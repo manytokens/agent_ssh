@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -26,16 +27,86 @@ type request struct {
 	Params  json.RawMessage `json:"params"`
 }
 
+// toolArguments are the arguments of a tools/call request.
+type toolArguments struct {
+	Argv    []string `json:"argv"`
+	Stdin   *string  `json:"stdin_base64"`
+	Path    string   `json:"path"`
+	Command string   `json:"command"`
+	DryRun  bool     `json:"dry_run"`
+}
+
+// accepts names the arguments of a tool, as its schema does.
+func accepts(tool string) []string {
+	names := []string{"argv", "stdin_base64", "dry_run"}
+	switch tool {
+	case "put", "get", "ls", "hash":
+		names = append(names, "path")
+	case "run":
+		names = append(names, "command")
+	}
+	return names
+}
+
+// parseArguments rejects names it does not know. Ignoring them would run a
+// command that was only to be previewed ("dryRun"), or in another directory.
+func parseArguments(tool string, raw json.RawMessage) (a toolArguments, err error) {
+	if len(raw) == 0 {
+		return a, nil
+	}
+	var given map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &given); err != nil {
+		return a, errors.New("Invalid tool arguments")
+	}
+	for name := range given {
+		if !slices.Contains(accepts(tool), name) {
+			return a, fmt.Errorf("Unknown argument %q for tool %s; it takes %s. Give command options such as --timeout or --cwd in argv", name, tool, strings.Join(accepts(tool), ", "))
+		}
+	}
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return a, fmt.Errorf("Invalid tool arguments: %v", err)
+	}
+	return a, nil
+}
+
+const requestLimit = 16 << 20
+
+var errRequestTooLong = errors.New("Request exceeds 16 MiB")
+
+// readRequest returns the next line. It skips one that exceeds the limit.
+func readRequest(r *bufio.Reader) ([]byte, error) {
+	var line []byte
+	long := false
+	for {
+		part, err := r.ReadSlice('\n')
+		if long = long || len(line)+len(part) > requestLimit; long {
+			line = nil
+		} else {
+			line = append(line, part...)
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil && (len(line) == 0 && !long || !errors.Is(err, io.EOF)) {
+			return nil, err
+		}
+		if long {
+			return nil, errRequestTooLong
+		}
+		return line, nil
+	}
+}
+
 var toolNames = []string{"command", "run", "put", "get", "ls", "hash", "info", "fs", "session", "job", "ps", "ports", "clip", "status"}
 
 func toolsList() []any {
 	var result []any
 	for _, name := range toolNames {
 		properties := map[string]any{"argv": map[string]any{"type": "array", "items": map[string]string{"type": "string"}}, "stdin_base64": map[string]string{"type": "string"}, "dry_run": map[string]any{"type": "boolean", "description": "Return an operation plan without executing scripts or changing target files."}}
-		if name == "put" || name == "get" || name == "ls" || name == "hash" {
+		if slices.Contains(accepts(name), "path") {
 			properties["path"] = map[string]string{"type": "string", "description": "Native absolute or relative path on the connected computer; argv supplies optional flags."}
 		}
-		if name == "run" {
+		if slices.Contains(accepts(name), "command") {
 			properties["command"] = map[string]string{"type": "string", "description": "PowerShell source on Windows, shell source on Unix. argv supplies optional flags."}
 		}
 		result = append(result, map[string]any{"name": name, "description": "Execute assh " + name + " on the connected computer. argv contains individual arguments; stdin_base64 supplies binary input. stdout_base64 carries the exact bytes when binary is true (8 MiB limit per stream; get supports --offset/--size). Use command with [help] to discover syntax. put/get use native filesystem paths on the connected computer.", "inputSchema": map[string]any{"type": "object", "properties": properties, "additionalProperties": false}})
@@ -132,14 +203,28 @@ func ServeMCP(ctx context.Context, in io.Reader, out, stderr io.Writer, handler 
 			closeTransport()
 		}
 	}
-	scanner := bufio.NewScanner(in)
-	scanner.Buffer(make([]byte, 4096), 16*1024*1024)
-	for scanner.Scan() {
+	reader := bufio.NewReaderSize(in, 64<<10)
+	var readErr error
+	for {
+		line, err := readRequest(reader)
+		if errors.Is(err, errRequestTooLong) {
+			write(json.RawMessage("null"), nil, -32600, err.Error())
+			continue
+		}
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				readErr = err
+			}
+			break
+		}
 		if ctx.Err() != nil {
 			break
 		}
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
 		var req request
-		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
+		if err := json.Unmarshal(line, &req); err != nil {
 			write(json.RawMessage("null"), nil, -32700, "Parse error")
 			continue
 		}
@@ -185,8 +270,10 @@ func ServeMCP(ctx context.Context, in io.Reader, out, stderr io.Writer, handler 
 				write(req.ID, nil, -32602, "Invalid initialize parameters")
 				continue
 			}
-			version := "2024-11-05"
-			if p.ProtocolVersion == "2025-03-26" || p.ProtocolVersion == "2025-06-18" || p.ProtocolVersion == "2025-11-25" {
+			// A client that asks for a version unknown here is offered the latest.
+			version := "2025-11-25"
+			switch p.ProtocolVersion {
+			case "2024-11-05", "2025-03-26", "2025-06-18":
 				version = p.ProtocolVersion
 			}
 			write(req.ID, map[string]any{"protocolVersion": version, "capabilities": map[string]any{"tools": map[string]any{}}, "serverInfo": map[string]string{"name": "assh", "version": appversion.Version}, "instructions": "Tools execute as the connected local user. Windows run uses PowerShell. Query command argv=[help] and info before work. Binary streams use base64. Dry-run previews operations without executing shell code."}, 0, "")
@@ -196,14 +283,8 @@ func ServeMCP(ctx context.Context, in io.Reader, out, stderr io.Writer, handler 
 			write(req.ID, map[string]any{"tools": toolsList()}, 0, "")
 		case "tools/call":
 			var p struct {
-				Name      string `json:"name"`
-				Arguments struct {
-					Argv    []string `json:"argv"`
-					Stdin   *string  `json:"stdin_base64"`
-					Path    string   `json:"path"`
-					Command string   `json:"command"`
-					DryRun  bool     `json:"dry_run"`
-				} `json:"arguments"`
+				Name      string          `json:"name"`
+				Arguments json.RawMessage `json:"arguments"`
 			}
 			if err := json.Unmarshal(req.Params, &p); err != nil {
 				write(req.ID, nil, -32602, "Invalid tool arguments")
@@ -219,32 +300,36 @@ func ServeMCP(ctx context.Context, in io.Reader, out, stderr io.Writer, handler 
 				write(req.ID, nil, -32602, "Unknown tool")
 				continue
 			}
+			arguments, err := parseArguments(p.Name, p.Arguments)
+			if err != nil {
+				write(req.ID, nil, -32602, err.Error())
+				continue
+			}
 			// put writes stdin to the target; a missing field must not mean "empty file".
-			if p.Name == "put" && p.Arguments.Stdin == nil && !p.Arguments.DryRun {
+			if p.Name == "put" && arguments.Stdin == nil && !arguments.DryRun {
 				write(req.ID, nil, -32602, "put requires stdin_base64 (use \"\" for an empty file)")
 				continue
 			}
 			var input []byte
-			if p.Arguments.Stdin != nil {
-				var err error
-				if input, err = base64.StdEncoding.DecodeString(*p.Arguments.Stdin); err != nil {
+			if arguments.Stdin != nil {
+				if input, err = base64.StdEncoding.DecodeString(*arguments.Stdin); err != nil {
 					write(req.ID, nil, -32602, "Invalid stdin_base64")
 					continue
 				}
 			}
-			args := p.Arguments.Argv
-			if p.Arguments.Path != "" {
-				args = append([]string{p.Arguments.Path}, args...)
+			args := arguments.Argv
+			if arguments.Path != "" {
+				args = append([]string{arguments.Path}, args...)
 			}
-			if p.Arguments.Command != "" {
-				args = append(args, p.Arguments.Command)
+			if arguments.Command != "" {
+				args = append(args, arguments.Command)
 			}
 			if p.Name == "ls" || p.Name == "hash" {
 				args = append([]string{"fs", p.Name}, args...)
 			} else if p.Name != "command" {
 				args = append([]string{p.Name}, args...)
 			}
-			if p.Arguments.DryRun {
+			if arguments.DryRun {
 				args = append([]string{"dry-run"}, args...)
 			}
 			key := string(req.ID)
@@ -292,7 +377,7 @@ func ServeMCP(ctx context.Context, in io.Reader, out, stderr io.Writer, handler 
 		}
 	}
 	// EOF closes the transport, including outstanding watches or jobs attached to it.
-	scanErr, cancelErr := scanner.Err(), ctx.Err()
+	cancelErr := ctx.Err()
 	stopInput()
 	cancel()
 	workers.Wait()
@@ -306,7 +391,7 @@ func ServeMCP(ctx context.Context, in io.Reader, out, stderr io.Writer, handler 
 	if cancelErr != nil {
 		return cancelErr
 	}
-	return scanErr
+	return readErr
 }
 
 // Cancel the actual transport read instead of abandoning a scanner goroutine.

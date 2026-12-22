@@ -8,6 +8,10 @@ import (
 	"os"
 	"os/exec"
 	"syscall"
+	"time"
+
+	"github.com/shirou/gopsutil/v4/process"
+	"golang.org/x/sys/unix"
 )
 
 func ConsoleWriter(f *os.File) io.Writer { return f }
@@ -67,6 +71,27 @@ func Start(cmd *exec.Cmd) (func(), error) {
 		return nil, err
 	}
 	return func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }, nil
+}
+
+// KillSession ends every process of a terminal session, given its leader.
+func KillSession(leader int) {
+	// Repeat for processes started while the list was read.
+	for range 5 {
+		pids, err := process.Pids()
+		found := false
+		for _, pid := range pids {
+			if sid, e := unix.Getsid(int(pid)); e == nil && sid == leader && syscall.Kill(int(pid), syscall.SIGKILL) == nil {
+				found = true
+			}
+		}
+		if err != nil {
+			_ = syscall.Kill(-leader, syscall.SIGKILL)
+		}
+		if !found {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 func StartInteractive(cmd *exec.Cmd) (func(), error) {

@@ -4,8 +4,10 @@ package execsvc
 
 import (
 	"agent_ssh/internal/toolproto"
+	"context"
 	"fmt"
 	"golang.org/x/sys/windows"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -134,6 +136,7 @@ func TestPowerShellExitCodesAndOutput(t *testing.T) {
 }
 
 func TestLongPowerShellScript(t *testing.T) {
+	t.Setenv("TMP", t.TempDir()) // other assh processes use the shared one
 	s := testService(t)
 	script := "$x = '" + strings.Repeat("a", 60000) + "'; $x.Length"
 	m, e := call(t, s, "run", "--json", script)
@@ -142,10 +145,30 @@ func TestLongPowerShellScript(t *testing.T) {
 	}
 	if left, _ := filepath.Glob(filepath.Join(os.TempDir(), "assh-*.ps1")); len(left) > 0 {
 		for _, f := range left {
-			if st, err := os.Stat(f); err == nil && time.Since(st.ModTime()) < time.Minute {
-				t.Fatalf("script file left behind: %s", f)
-			}
+			t.Fatalf("script file left behind: %s", f)
 		}
+	}
+}
+
+// PowerShell and cmd ignore a closed output.
+func TestCommandEndsWhenNobodyReadsItsOutputOnWindows(t *testing.T) {
+	for _, args := range [][]string{{"powershell.exe", "-NoProfile", "-Command", "while(1){'y'}"}, {"cmd.exe", "/c", "for /l %i in () do @echo y"}} {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		_, err := Run(ctx, exec.Command(args[0], args[1:]...), strings.NewReader(""), closedWriter{}, io.Discard)
+		if cancel(); err != nil {
+			t.Errorf("%s kept running: %v", args[0], err)
+		}
+	}
+}
+
+func TestGitBashSignalStatus(t *testing.T) {
+	s := testService(t)
+	m, e := call(t, s, "bash", "--json", "-c", "kill -TERM $$")
+	if e != nil && m == nil {
+		t.Skip(e)
+	}
+	if m["exit_code"].(float64) != 143 {
+		t.Fatal(m, e)
 	}
 }
 

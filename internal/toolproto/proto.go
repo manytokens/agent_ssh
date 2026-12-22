@@ -11,6 +11,7 @@ import (
 type Handler func(context.Context, []string, io.Reader, io.Writer, io.Writer) error
 
 type Terminal struct {
+	Name       string // TERM of the client
 	Cols, Rows uint32
 	Resizes    <-chan []byte
 }

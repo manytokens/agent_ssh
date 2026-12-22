@@ -15,6 +15,7 @@ import (
 	"agent_ssh/internal/execsvc"
 	"agent_ssh/internal/filesvc"
 	"agent_ssh/internal/sysinfo"
+	"agent_ssh/internal/toolproto"
 	"agent_ssh/internal/toolrpc"
 )
 
@@ -44,6 +45,7 @@ The target is the computer running assh, not the Linux relay.
 Use assh info --json for the real OS user, shell and working directory.
 
   assh run [--timeout 30s] [--json] [--dry-run] 'PowerShell script'
+  assh < FILE                      run a long script from a file on the relay
   assh bash [-lc 'script']          Git Bash on Windows, native Bash on Linux
   assh wsl [-d DISTRO] [-u USER] [--cd PATH] [--exec COMMAND ARGS...]
   assh fs ls|stat|hash|find PATH --json
@@ -51,6 +53,7 @@ Use assh info --json for the real OS user, shell and working directory.
   assh get SOURCE DEST             verified, resumable file/directory download
   assh sync SOURCE DEST [--exclude PATTERN] [--dry-run]
   assh session new|list|send|read|attach|close ...
+  assh session read ID --new --wait 2s   only the output since the last --new
   assh job start|list|log|wait|kill|remove ...
   assh job clean [--older-than 24h] [--dry-run]
   assh watch DIRECTORY             JSONL filesystem events
@@ -62,7 +65,8 @@ Use assh info --json for the real OS user, shell and working directory.
   assh mcp                        MCP over SSH stdio (no banner on this stream)
   assh dry-run OPERATION ...       preview, without executing the operation
 
-Scripts are not translated between PowerShell and Bash. Windows absolute file
+Quote a script as one argument; separate ones are joined only if all are plain
+words. Scripts are not translated between PowerShell and Bash. Windows absolute file
 paths accept D:/dir, /D:/dir and /d/dir. Use --text only for text transfers.
 PTY output is a combined terminal stream; --json exec separates stdout/stderr.
 Jobs/sessions survive individual SSH tool connections, and end when the assh
@@ -190,7 +194,9 @@ func (s *Service) Handle(ctx context.Context, args []string, in io.Reader, out, 
 				isDry = true
 			}
 		}
-		if !isDry {
+		// Without a terminal the shell runs a script from stdin, whose output
+		// must stay exact.
+		if _, interactive := toolproto.TerminalFromContext(ctx); interactive && !isDry {
 			id := sysinfo.Identity()
 			fmt.Fprintf(out, "assh: %s local shell, OS user %s, cwd %s\r\nUse the relay's assh help / assh capabilities --json for tools.\r\n", runtime.GOOS, id["username"], s.cfg.WorkDir)
 		}

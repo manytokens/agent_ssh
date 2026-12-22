@@ -19,7 +19,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -226,14 +228,11 @@ func parse(args []string) (o options, err error) {
 			var v string
 			v, err = value()
 			if err == nil {
-				o.timeout, err = time.ParseDuration(v)
-				if err != nil {
-					var n float64
-					n, err = strconv.ParseFloat(v, 64)
-					o.timeout = time.Duration(n * float64(time.Second))
-				}
-				if o.timeout <= 0 && err == nil {
+				if o.timeout, err = parseDuration(v); err == nil && o.timeout == 0 {
 					err = errors.New("timeout must be positive")
+				}
+				if err != nil {
+					err = fmt.Errorf("invalid --timeout %q: %w", v, err)
 				}
 			}
 		case "--cwd":
@@ -251,6 +250,23 @@ func parse(args []string) (o options, err error) {
 	return o, nil
 }
 
+// parseDuration accepts Go durations and plain seconds.
+func parseDuration(v string) (time.Duration, error) {
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		var n float64
+		n, err = strconv.ParseFloat(v, 64)
+		d = time.Duration(n * float64(time.Second))
+	}
+	if err != nil {
+		return 0, errors.New("use a duration such as 30s, 5m or a number of seconds")
+	}
+	if d < 0 {
+		return 0, errors.New("a duration cannot be negative")
+	}
+	return d, nil
+}
+
 func encodePowerShell(text string) string {
 	u := utf16.Encode([]rune(text))
 	b := make([]byte, len(u)*2)
@@ -258,6 +274,33 @@ func encodePowerShell(text string) string {
 		binary.LittleEndian.PutUint16(b[i*2:], v)
 	}
 	return base64.StdEncoding.EncodeToString(b)
+}
+
+// script returns the text of a run or job. It is one argument: shell quoting is
+// gone from separate ones, so they are joined only where that changes nothing
+// ("run git status").
+func (o options) script(operation string) (string, error) {
+	if len(o.argv) > 1 {
+		for _, a := range o.argv {
+			if !plainWord(a) {
+				return "", fmt.Errorf("%s takes one script; joining separate arguments would lose the quoting of %q. Quote the whole script as one argument", operation, a)
+			}
+		}
+	}
+	return strings.Join(o.argv, " "), nil
+}
+
+// plainWord reports that every shell reads the word as exactly itself.
+func plainWord(s string) bool {
+	return s != "" && strings.IndexFunc(s, func(r rune) bool {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r > unicode.MaxASCII && unicode.IsLetter(r) {
+			return false
+		}
+		if runtime.GOOS == "windows" {
+			return !strings.ContainsRune(`-_./:=+\`, r)
+		}
+		return !strings.ContainsRune("-_./:=+,@%", r)
+	}) < 0
 }
 func powerShell(shell string) bool {
 	b := strings.ToLower(strings.TrimSuffix(filepath.Base(shell), ".exe"))
@@ -318,36 +361,49 @@ func psWrapper(path string) string {
 		"if (-not $global:__assh_ok) { if ($global:LASTEXITCODE) { exit $global:LASTEXITCODE }; exit 1 }; exit 0"
 }
 
+// Windows limits a command line to 32767 characters and Linux one argument to
+// 128 KiB; a longer script is passed as a file.
+const longScript = 30_000
+
 // ShellCommand builds the process that runs script text in shell, for run,
 // jobs and plain SSH exec alike. PowerShell gets the script-file wrapper,
 // cmd.exe /d /s /c, any other shell -c. The cleanup function removes the
 // script file; a dry run writes none and its argv names a placeholder.
 func ShellCommand(shell, text string, dry bool) (*exec.Cmd, func(), error) {
-	if powerShell(shell) {
-		path := filepath.Join(os.TempDir(), "assh-SCRIPT.ps1")
-		cleanup := func() {}
-		if !dry {
-			f, e := os.CreateTemp("", "assh-*.ps1")
-			if e != nil {
-				return nil, nil, e
-			}
-			path = f.Name()
-			_, e = f.WriteString(text)
-			if ce := f.Close(); e == nil {
-				e = ce
-			}
-			if e != nil {
-				os.Remove(path)
-				return nil, nil, e
-			}
-			cleanup = func() { os.Remove(path) }
-		}
-		return exec.Command(shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", encodePowerShell(psWrapper(path))), cleanup, nil
-	}
-	if strings.EqualFold(strings.TrimSuffix(filepath.Base(shell), ".exe"), "cmd") {
+	ps := powerShell(shell)
+	cmdExe := strings.EqualFold(strings.TrimSuffix(filepath.Base(shell), ".exe"), "cmd")
+	if cmdExe {
 		return exec.Command(shell, "/d", "/s", "/c", text), func() {}, nil
 	}
-	return exec.Command(shell, "-c", text), func() {}, nil
+	if !ps && len(text) < longScript {
+		return exec.Command(shell, "-c", text), func() {}, nil
+	}
+	ext := ".sh"
+	if ps {
+		ext = ".ps1"
+	}
+	path := filepath.Join(os.TempDir(), "assh-SCRIPT"+ext)
+	cleanup := func() {}
+	if !dry {
+		f, e := os.CreateTemp("", "assh-*"+ext)
+		if e != nil {
+			return nil, nil, e
+		}
+		path = f.Name()
+		_, e = f.WriteString(text)
+		if ce := f.Close(); e == nil {
+			e = ce
+		}
+		if e != nil {
+			os.Remove(path)
+			return nil, nil, e
+		}
+		cleanup = func() { os.Remove(path) }
+	}
+	if !ps {
+		return exec.Command(shell, path), cleanup, nil
+	}
+	return exec.Command(shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", encodePowerShell(psWrapper(path))), cleanup, nil
 }
 
 // command returns a cleanup function that removes any script file it wrote.
@@ -370,7 +426,10 @@ func (s *Service) command(kind string, o options) (*exec.Cmd, func(), error) {
 		}
 		a := o.argv
 		if len(a) == 0 {
-			a = []string{"--noprofile", "--norc", "-i"}
+			a = []string{"--noprofile", "--norc"}
+			if o.pty {
+				a = append(a, "-i")
+			}
 		}
 		cmd = exec.Command(p, a...)
 	case "wsl":
@@ -404,7 +463,11 @@ func (s *Service) command(kind string, o options) (*exec.Cmd, func(), error) {
 		if !o.separated && strings.HasPrefix(o.argv[0], "--") {
 			return nil, nil, fmt.Errorf("unknown option %s (put -- before a script that begins with --)", o.argv[0])
 		}
-		if cmd, cleanup, e = ShellCommand(p, strings.Join(o.argv, " "), o.dry); e != nil {
+		text, e := o.script(kind)
+		if e != nil {
+			return nil, nil, e
+		}
+		if cmd, cleanup, e = ShellCommand(p, text, o.dry); e != nil {
 			return nil, nil, e
 		}
 	}
@@ -449,8 +512,15 @@ type Result struct {
 	StdoutBase64 string  `json:"stdout_base64,omitempty"`
 }
 
+// code is the exit status a shell would report for the result of Wait: that of
+// the process, or 128 plus the signal that ended it.
 func code(err error) int {
 	if err == nil {
+		return 0
+	}
+	// Wait reports this only for a process that succeeded and left its output
+	// open in another one.
+	if errors.Is(err, exec.ErrWaitDelay) {
 		return 0
 	}
 	var e *exec.ExitError
@@ -458,8 +528,21 @@ func code(err error) int {
 		if n := e.ExitCode(); n >= 0 {
 			return SignedExit(n)
 		}
+		if status, ok := e.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			return 128 + int(status.Signal())
+		}
 	}
 	return 1
+}
+
+// exitCode is code for a command that may be Git Bash, which reports the end
+// by a signal as an exit status of 256 times its number.
+func exitCode(cmd *exec.Cmd, err error) int {
+	n := code(err)
+	if runtime.GOOS == "windows" && strings.EqualFold(filepath.Base(cmd.Path), "bash.exe") && n&0xff == 0 && n>>8 > 0 && n>>8 <= 64 {
+		return 128 + n>>8
+	}
+	return n
 }
 
 // SignedExit maps a Windows DWORD exit status to the int32 the program
@@ -510,7 +593,18 @@ func (s *Service) Handle(ctx context.Context, args []string, in io.Reader, out, 
 	}
 	term, hasTerm := toolproto.TerminalFromContext(ctx)
 	if args[0] == "shell" && !hasTerm && !o.pty && !o.dry {
-		return errors.New("interactive shell requires a PTY; connect with ssh -tt")
+		// Without a terminal, a shell runs what it is given on stdin.
+		b, e := io.ReadAll(io.LimitReader(in, 16<<20+1))
+		if e != nil {
+			return e
+		}
+		if len(b) > 16<<20 {
+			return errors.New("script exceeds 16 MiB")
+		}
+		if len(bytes.TrimSpace(b)) == 0 {
+			return errors.New("interactive shell requires a PTY; connect with ssh -tt")
+		}
+		args, o.argv, in = []string{"run"}, []string{string(b)}, strings.NewReader("")
 	}
 	if o.pty || args[0] == "shell" || (hasTerm && (args[0] == "bash" || args[0] == "wsl")) {
 		resize := make(chan Size, 1)
@@ -554,44 +648,21 @@ func (s *Service) Handle(ctx context.Context, args []string, in io.Reader, out, 
 	}
 	started := time.Now()
 	ob, eb := &logBuffer{}, &logBuffer{}
+	stdout, errout := out, stderr
 	if o.json {
-		cmd.Stdout = ob
-		cmd.Stderr = eb
-	} else {
-		cmd.Stdout = out
-		cmd.Stderr = stderr
+		stdout, errout = ob, eb
 	}
-	// StdinPipe avoids exec.Wait waiting on an arbitrary request reader after the child exits.
-	input, e := cmd.StdinPipe()
-	if e != nil {
+	n, e := Run(ctx, cmd, in, stdout, errout)
+	timed := errors.Is(e, context.DeadlineExceeded)
+	if e != nil && ctx.Err() == nil {
 		return e
 	}
-	stop, e := platform.Start(cmd)
-	if e != nil {
-		input.Close()
-		return e
-	}
-	var once sync.Once
-	kill := func() { once.Do(stop) }
-	defer kill()
-	go func() { io.Copy(input, in); input.Close() }()
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	timed := false
-	select {
-	case e = <-done:
-	case <-ctx.Done():
-		timed = errors.Is(ctx.Err(), context.DeadlineExceeded)
-		kill()
-		e = <-done
-	}
-	n := code(e)
 	if timed {
 		n = 124
 	}
 	if o.json {
-		a, _, ta := ob.snapshot(0)
-		b, _, tb := eb.snapshot(0)
+		a, _, ta := ob.textSnapshot(0, true)
+		b, _, tb := eb.textSnapshot(0, true)
 		r := Result{Stdout: a, Stderr: b, ExitCode: n, Duration: time.Since(started).Seconds(), TimedOut: timed, Truncated: ta || tb}
 		// JSON strings cannot carry arbitrary bytes; keep them exact in base64.
 		if !utf8.ValidString(a) {
@@ -605,6 +676,8 @@ func (s *Service) Handle(ctx context.Context, args []string, in io.Reader, out, 
 }
 
 // logBuffer retains the last 4 MiB. Absolute offsets make truncation visible.
+// It lets the slice grow to twice that before it drops the oldest half, so that
+// each byte is moved about once however small the writes are.
 type logBuffer struct {
 	mu      sync.Mutex
 	b       []byte
@@ -622,9 +695,9 @@ func (b *logBuffer) Write(p []byte) (int, error) {
 	} else {
 		b.b = append(b.b, p...)
 	}
-	if len(b.b) > outputLimit {
+	if len(b.b) > 2*outputLimit {
 		drop := len(b.b) - outputLimit
-		b.b = append([]byte(nil), b.b[drop:]...)
+		b.b = b.b[:copy(b.b, b.b[drop:])]
 		b.base += int64(drop)
 	}
 	if b.notify != nil {
@@ -636,11 +709,12 @@ func (b *logBuffer) Write(p []byte) (int, error) {
 func (b *logBuffer) snapshot(offset int64) (string, int64, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	truncated := offset < b.base
-	if offset < b.base {
-		offset = b.base
-	}
 	end := b.base + int64(len(b.b))
+	first := max(b.base, end-outputLimit)
+	truncated := offset < first
+	if truncated {
+		offset = first
+	}
 	if offset > end {
 		offset = end
 	}
@@ -665,6 +739,12 @@ func trimIncompleteUTF8(s string) string {
 
 func (b *logBuffer) textSnapshot(offset int64, final bool) (string, int64, bool) {
 	a, next, truncated := b.snapshot(offset)
+	if truncated {
+		// The cut may have split a character.
+		for i := 0; i < utf8.UTFMax && a != "" && !utf8.RuneStart(a[0]); i++ {
+			a = a[1:]
+		}
+	}
 	if !final {
 		complete := trimIncompleteUTF8(a)
 		next -= int64(len(a) - len(complete))
@@ -710,7 +790,22 @@ type task struct {
 	logMu            sync.Mutex
 	logDir           string
 	interrupted      bool
+	closed           bool // ended by session close, which is not a failure
+	seen, seenErr    int64
 	cleanup          func()
+}
+
+// ended returns the exit code to record. The caller holds t.mu.
+func (t *task) ended(status int) int {
+	switch {
+	case t.interrupted:
+		return 130
+	case t.timedOut:
+		return 124
+	case t.closed:
+		return 0
+	}
+	return status
 }
 
 func (t *task) result(offset int64) map[string]any {
@@ -832,13 +927,7 @@ func (s *Service) startTask(kind string, o options) (t *task, err error) {
 	go func() {
 		err := cmd.Wait()
 		t.mu.Lock()
-		if t.interrupted {
-			t.exitCode = 130
-		} else if t.timedOut {
-			t.exitCode = 124
-		} else {
-			t.exitCode = code(err)
-		}
+		t.exitCode = t.ended(exitCode(cmd, err))
 		t.finished = time.Now()
 		t.mu.Unlock()
 		t.kill()
@@ -901,6 +990,9 @@ func (s *Service) taskCommand(ctx context.Context, kind string, args []string, i
 		o, e := parse(args[1:])
 		if e != nil {
 			return e
+		}
+		if kind == "session" && len(o.argv) > 0 {
+			return fmt.Errorf("session new does not take %q; run commands with session send", o.argv[0])
 		}
 		if o.dry {
 			if kind == "job" {
@@ -969,50 +1061,69 @@ func (s *Service) taskCommand(ctx context.Context, kind string, args []string, i
 	if t == nil || t.kind != kind {
 		return errors.New("unknown " + kind + " ID")
 	}
-	offset := int64(0)
-	stderrOffset := int64(0)
-	wait := time.Duration(0)
-	rest := []string{}
-	dry := false
-	var timeout time.Duration
+	var offset, stderrOffset int64
+	var wait, timeout time.Duration
+	var rest options
+	dry, onlyNew := false, false
 	for i := 2; i < len(args); i++ {
-		switch args[i] {
-		case "--dry-run":
-			dry = true
-		case "--json":
-		case "--timeout":
-			i++
-			if i >= len(args) {
-				return errors.New("--timeout requires value")
+		flag, value, inline := strings.Cut(args[i], "=")
+		switch flag {
+		case "--offset", "--stderr-offset", "--wait", "--timeout":
+			if action == "send" {
+				return fmt.Errorf("send does not support %s; put -- before text that begins with --", flag)
 			}
-			opts, err := parse([]string{"--timeout", args[i]})
-			if err != nil {
-				return err
-			}
-			timeout = opts.timeout
-		case "--offset", "--stderr-offset", "--wait":
-			f := args[i]
-			i++
-			if i >= len(args) {
-				return fmt.Errorf("%s requires value", f)
+			if !inline {
+				i++
+				if i >= len(args) {
+					return fmt.Errorf("%s requires value", flag)
+				}
+				value = args[i]
 			}
 			var e error
-			if f == "--offset" {
-				offset, e = strconv.ParseInt(args[i], 10, 64)
-			} else if f == "--stderr-offset" {
-				stderrOffset, e = strconv.ParseInt(args[i], 10, 64)
-			} else {
-				wait, e = time.ParseDuration(args[i])
+			switch flag {
+			case "--offset":
+				offset, e = strconv.ParseInt(value, 10, 64)
+			case "--stderr-offset":
+				stderrOffset, e = strconv.ParseInt(value, 10, 64)
+			case "--wait":
+				wait, e = parseDuration(value)
+			case "--timeout":
+				timeout, e = parseDuration(value)
 			}
 			if e != nil || offset < 0 || stderrOffset < 0 {
-				return errors.New("invalid offset or wait")
+				return fmt.Errorf("invalid %s %q", flag, value)
 			}
+			continue
+		}
+		switch a := args[i]; {
+		case a == "--dry-run":
+			dry = true
+		case a == "--json":
+		case a == "--new" && action == "read":
+			onlyNew = true
+		case a == "--":
+			rest.argv = append(rest.argv, args[i+1:]...)
+			i = len(args)
+		case strings.HasPrefix(a, "--"):
+			return fmt.Errorf("unknown option %s for %s %s (put -- before text that begins with --)", a, kind, action)
 		default:
-			rest = append(rest, args[i])
+			rest.argv = append(rest.argv, a)
 		}
 	}
+	if len(rest.argv) > 0 && action != "send" {
+		return fmt.Errorf("unexpected argument %q for %s %s", rest.argv[0], kind, action)
+	}
+	text, e := rest.script(kind + " send")
+	if e != nil {
+		return e
+	}
+	if onlyNew {
+		t.mu.Lock()
+		offset, stderrOffset = max(offset, t.seen), max(stderrOffset, t.seenErr)
+		t.mu.Unlock()
+	}
 	if dry {
-		return jsonOut(out, map[string]any{"dry_run": true, "action": action, "id": t.id, "input": strings.Join(rest, " ")})
+		return jsonOut(out, map[string]any{"dry_run": true, "action": action, "id": t.id, "input": text})
 	}
 	if timeout > 0 {
 		var cancel context.CancelFunc
@@ -1034,8 +1145,7 @@ func (s *Service) taskCommand(ctx context.Context, kind string, args []string, i
 	}
 	switch action {
 	case "send":
-		text := strings.Join(rest, " ")
-		if len(rest) == 0 {
+		if len(rest.argv) == 0 {
 			b, e := io.ReadAll(io.LimitReader(in, 1<<20+1))
 			if e != nil {
 				return e
@@ -1086,15 +1196,27 @@ func (s *Service) taskCommand(ctx context.Context, kind string, args []string, i
 				}
 			}
 		}
-		return jsonOut(out, result())
+		m := result()
+		if onlyNew {
+			t.mu.Lock()
+			t.seen, t.seenErr = m["offset"].(int64), m["stderr_offset"].(int64)
+			t.mu.Unlock()
+		}
+		return jsonOut(out, m)
 	case "wait":
 		select {
 		case <-t.done:
 		case <-ctx.Done():
+			if timeout > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return fmt.Errorf("%s is still running after %s: %w", kind, timeout, ctx.Err())
+			}
 			return ctx.Err()
 		}
 		return jsonOut(out, result())
 	case "close", "kill":
+		t.mu.Lock()
+		t.closed = action == "close" && kind == "session"
+		t.mu.Unlock()
 		t.kill()
 		<-t.done
 		return jsonOut(out, result())

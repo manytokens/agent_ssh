@@ -83,6 +83,9 @@ func (s *Service) manageJobs(args []string, out io.Writer) error {
 	var older time.Duration
 	dry := false
 	for i := 1; i < len(args); i++ {
+		if v, ok := strings.CutPrefix(args[i], "--older-than="); ok {
+			args = append(append(append([]string{}, args[:i]...), "--older-than", v), args[i+1:]...)
+		}
 		switch args[i] {
 		case "--json":
 		case "--dry-run":

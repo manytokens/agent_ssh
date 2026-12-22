@@ -3,10 +3,11 @@
 package execsvc
 
 import (
-	"github.com/creack/pty"
 	"os"
 	"os/exec"
-	"syscall"
+
+	"agent_ssh/internal/platform"
+	"github.com/creack/pty"
 )
 
 type unixTerminal struct {
@@ -25,4 +26,7 @@ func (t *unixTerminal) Resize(z Size) error {
 	return pty.Setsize(t.File, &pty.Winsize{Cols: z.Cols, Rows: z.Rows})
 }
 func (t *unixTerminal) Wait() (int, error) { e := t.cmd.Wait(); return code(e), nil }
-func (t *unixTerminal) Kill()              { syscall.Kill(-t.cmd.Process.Pid, syscall.SIGKILL) }
+
+// An interactive shell gives each of its jobs a process group of its own, so
+// the group of the shell is not the whole tree.
+func (t *unixTerminal) Kill() { platform.KillSession(t.cmd.Process.Pid) }

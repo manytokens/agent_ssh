@@ -33,26 +33,16 @@ func (s *Service) startPTYTask(t *task, o options) (*task, error) {
 	var once sync.Once
 	t.kill = func() { once.Do(p.Kill) }
 	s.tasks[t.id] = t
-	copied := make(chan struct{})
-	go func() {
-		var out io.Writer = &t.stdout
-		if t.diskOut != nil {
-			out = io.MultiWriter(t.diskOut, &t.stdout)
-		}
-		io.Copy(out, p)
-		close(copied)
-	}()
+	var out io.Writer = &t.stdout
+	if t.diskOut != nil {
+		out = io.MultiWriter(t.diskOut, &t.stdout)
+	}
+	output := copyStream(p, out, t.kill, func() { p.Close() })
 	go func() {
 		n, _ := p.Wait()
-		<-copied
+		drain(context.Background(), terminalGrace(), output)
 		t.mu.Lock()
-		if t.interrupted {
-			t.exitCode = 130
-		} else if t.timedOut {
-			t.exitCode = 124
-		} else {
-			t.exitCode = n
-		}
+		t.exitCode = t.ended(n)
 		t.finished = time.Now()
 		t.mu.Unlock()
 		t.kill()

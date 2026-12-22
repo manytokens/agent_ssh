@@ -14,7 +14,12 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
+
+type closedWriter struct{}
+
+func (closedWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 
 func testService(t *testing.T) *Service {
 	t.Helper()
@@ -429,5 +434,98 @@ func TestBashDirectArgvAndCWD(t *testing.T) {
 	out := m["stdout"].(string)
 	if !strings.Contains(out, filepath.Base(s.workdir)) || !strings.HasSuffix(out, literal) {
 		t.Fatal(out)
+	}
+}
+
+// Joining arguments drops the quoting that made them separate, so only plain
+// words may be joined.
+func TestSeparateArgumentsAreNotReinterpreted(t *testing.T) {
+	s := testService(t)
+	for _, args := range [][]string{
+		{"run", "echo", "a b"}, {"run", "echo", "$HOME"}, {"run", "--", "echo", "a;b"},
+		{"run", "--dry-run", "echo", ""}, {"job", "start", "echo", "it's"}, {"job", "start", "--dry-run", "echo", "a|b"},
+	} {
+		m, err := call(t, s, args...)
+		if err == nil || !strings.Contains(err.Error(), "one argument") {
+			t.Fatalf("%q: %v %v", args, m, err)
+		}
+	}
+	if m, err := call(t, s, "run", "--json", "echo", "a-b_c.d:e=f", "é"); err != nil || strings.TrimSpace(fmt.Sprint(m["stdout"])) != "a-b_c.d:e=f é" && runtime.GOOS != "windows" {
+		t.Fatal(m, err)
+	}
+	if len(s.tasks) != 0 {
+		t.Fatal("a rejected job was started")
+	}
+}
+
+func TestTaskOptions(t *testing.T) {
+	s := testService(t)
+	m, err := call(t, s, "session", "new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := m["id"].(string)
+	for _, args := range [][]string{
+		{"session", "read", id, "--ofset", "1"}, {"session", "read", id, "extra"}, {"session", "read", id, "--offset"},
+		{"session", "read", id, "--offset=-1"}, {"session", "read", id, "--wait=soon"}, {"session", "send", id, "--wait", "1s"},
+		{"session", "send", id, "echo", "a b"}, {"session", "new", "echo hi"},
+	} {
+		if m, err := call(t, s, args...); err == nil {
+			t.Fatalf("%q was accepted: %v", args, m)
+		}
+	}
+	read := func(args ...string) string {
+		m, err := call(t, s, append([]string{"session", "read", id}, args...)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprint(m["stdout"])
+	}
+	waitFor := func(text string, args ...string) (all string) {
+		for deadline := time.Now().Add(15 * time.Second); !strings.Contains(all, text); {
+			if all += read(args...); time.Now().After(deadline) {
+				t.Fatalf("no %q in %q", text, all)
+			}
+		}
+		return all
+	}
+	if _, err = call(t, s, "session", "send", id, "--", "echo first"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("first", "--new", "--wait=1s")
+	if _, err = call(t, s, "session", "send", id, "echo second"); err != nil {
+		t.Fatal(err)
+	}
+	if got := waitFor("second", "--new", "--wait=1s"); strings.Contains(got, "first") {
+		t.Fatalf("--new repeated output: %q", got)
+	}
+	if got := read(); !strings.Contains(got, "first") || !strings.Contains(got, "second") {
+		t.Fatalf("history was lost: %q", got)
+	}
+	if m, err = call(t, s, "session", "close", id); err != nil || m["exit_code"] != float64(0) {
+		t.Fatal(m, err)
+	}
+}
+
+func TestLogBufferKeepsNewestText(t *testing.T) {
+	b := &logBuffer{}
+	line := []byte("é0123456789abcdef\n")
+	var all bytes.Buffer
+	for all.Len() < 3*outputLimit {
+		b.Write(line)
+		all.Write(line)
+	}
+	raw, next, truncated := b.snapshot(0)
+	if len(raw) != outputLimit || next != int64(all.Len()) || !truncated || raw != all.String()[all.Len()-outputLimit:] {
+		t.Fatal(len(raw), next, truncated)
+	}
+	for _, extra := range []string{"", "x"} {
+		b.Write([]byte(extra))
+		if text, _, _ := b.textSnapshot(0, true); !utf8.ValidString(text) || len(text) < outputLimit-1 {
+			t.Fatal("a cut character was returned", len(text))
+		}
+	}
+	if raw, _, truncated = b.snapshot(next - 10); raw != all.String()[all.Len()-10:]+"x" || truncated {
+		t.Fatalf("%q %v", raw, truncated)
 	}
 }

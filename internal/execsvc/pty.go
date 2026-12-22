@@ -4,8 +4,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"os/exec"
+	"runtime"
 	"sync"
+
+	"agent_ssh/internal/toolproto"
 )
 
 type Size struct{ Cols, Rows uint16 }
@@ -34,6 +38,7 @@ func (s *Service) HandlePTY(ctx context.Context, args []string, in io.Reader, ou
 	if e != nil {
 		return e
 	}
+	o.pty = true
 	if o.json {
 		return errors.New("--json requires non-PTY execution because terminal output merges stdout and stderr")
 	}
@@ -80,6 +85,14 @@ func (s *Service) HandlePTY(ctx context.Context, args []string, in io.Reader, ou
 	if size.Rows == 0 {
 		size.Rows = 30
 	}
+	if cmd.Env == nil {
+		cmd.Env = os.Environ()
+	}
+	if term, _ := toolproto.TerminalFromContext(ctx); term.Name != "" {
+		cmd.Env = append(cmd.Env, "TERM="+term.Name)
+	} else if runtime.GOOS != "windows" && os.Getenv("TERM") == "" {
+		cmd.Env = append(cmd.Env, "TERM=xterm-256color")
+	}
 	if o.timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, o.timeout)
@@ -93,37 +106,43 @@ func (s *Service) HandlePTY(ctx context.Context, args []string, in io.Reader, ou
 	var once sync.Once
 	kill := func() { once.Do(p.Kill) }
 	defer kill()
-	copied := make(chan struct{})
-	go func() { io.Copy(out, p); close(copied) }()
+	output := copyStream(p, out, kill, func() { p.Close() })
 	go func() {
 		if in != nil {
-			io.Copy(p, in)
+			if _, e := io.Copy(p, in); e == nil && runtime.GOOS != "windows" {
+				p.Write([]byte{4}) // the end of piped input is Ctrl+D to a terminal
+			}
 		}
 	}()
 	done := make(chan struct{})
 	n := 0
 	var waitErr error
 	go func() { n, waitErr = p.Wait(); close(done) }()
+	// A background process of the shell may keep the terminal open. Like sshd,
+	// end with the shell once its own output has been sent.
+	end := func() {
+		kill()
+		<-done
+		bounded, cancel := context.WithTimeout(context.Background(), outputGrace)
+		defer cancel()
+		drain(bounded, terminalGrace(), output)
+	}
 	for {
 		select {
 		case <-done:
-			<-copied
+			drain(ctx, terminalGrace(), output)
 			if waitErr != nil {
 				return waitErr
 			}
 			return exit(n)
 		case <-ctx.Done():
-			kill()
-			<-done
-			<-copied
+			end()
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				return exit(124)
 			}
 			return ctx.Err()
 		case <-s.ctx.Done():
-			kill()
-			<-done
-			<-copied
+			end()
 			return s.ctx.Err()
 		case z, ok := <-resize:
 			if !ok {
@@ -131,9 +150,7 @@ func (s *Service) HandlePTY(ctx context.Context, args []string, in io.Reader, ou
 				continue
 			}
 			if e := p.Resize(z); e != nil {
-				kill()
-				<-done
-				<-copied
+				end()
 				return e
 			}
 		}

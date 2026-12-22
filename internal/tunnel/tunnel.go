@@ -40,7 +40,9 @@ type Config struct {
 	ConnectTimeout int    `json:"connect_timeout"`
 	// Forwards gives the user's port forwards to the tunnel, for a profile
 	// without an interactive login (start, run, --no-shell).
-	Forwards     bool   `json:"forwards,omitempty"`
+	Forwards bool `json:"forwards,omitempty"`
+	// PTY starts with a fallback, before the normal connection has failed.
+	PTY          bool   `json:"pty,omitempty"`
 	ForwardAgent string `json:"-"`
 	HostKey      string `json:"-"`
 	// AgentSocket is the tunnel's forwarded agent on the relay when the login
@@ -53,8 +55,13 @@ type Config struct {
 	ID string `json:"-"`
 	// Jump is the ProxyJump that OpenSSH resolves from SSHArgs.
 	Jump string `json:"-"`
+	// KeepAlive tells that the OpenSSH configuration has a ServerAliveInterval.
+	KeepAlive bool `json:"-"`
 	// Fallback is viaJump or viaRelay, or empty for a normal connection.
 	Fallback string `json:"-"`
+	// Failed is when the normal connection last got no answer, if Fallback is
+	// remembered from an earlier start.
+	Failed time.Time `json:"-"`
 	// Proxy is the assh executable, which the fallback runs as ProxyCommand.
 	Proxy string `json:"-"`
 	// RoundTrip receives the measured time of a message to the relay and back.
@@ -186,10 +193,13 @@ func (c Config) Args() []string {
 	// confirmations before requesting this session. cat keeps the session
 	// alive without polling or a custom relay service.
 	args = append(args, remoteCommand(c.ReadyCommand())...)
-	defaults := []string{
-		"-o", "ServerAliveInterval=15",
-		"-o", "ServerAliveCountMax=3",
-		"-o", fmt.Sprintf("ConnectTimeout=%d", c.connectTimeout())}
+	// Without a mark, the request for the session arrives even where low
+	// priority packets are lost. The relay's sshd would otherwise hold the port
+	// for a connection that has no session by which release could find it.
+	defaults := []string{"-o", "IPQoS=none", "-o", fmt.Sprintf("ConnectTimeout=%d", c.connectTimeout())}
+	if !c.KeepAlive {
+		defaults = append(defaults, "-o", "ServerAliveInterval=15")
+	}
 	user, open := c.connectionArgs()
 	if !open {
 		return append(append(args, defaults...), user...)
@@ -216,7 +226,8 @@ type Update struct {
 	Error       string
 	AgentSocket string
 	RemotePort  int
-	Fallback    string // of this connection or of the next attempt
+	Fallback    string    // of this connection or of the next attempt
+	Failed      time.Time // the last normal connection without an answer, unless one has got online
 	Session     Session
 }
 
@@ -243,7 +254,11 @@ func Run(ctx context.Context, c Config, logger *slog.Logger, diagnostics io.Writ
 	delay := time.Second
 	c.ID = randomID()
 	held := map[int]string{c.Previous.Port: c.Previous.ID}
-	worked := "" // the fallback that has connected
+	worked := ""    // the fallback that has connected
+	normal := false // the normal connection has connected
+	if c.Fallback != "" {
+		logger.Info(c.StartMessage())
+	}
 	automatic := c.RemotePort == 0
 	if automatic {
 		c.RemotePort = 22222
@@ -256,9 +271,11 @@ func Run(ctx context.Context, c Config, logger *slog.Logger, diagnostics io.Writ
 			// Keep the chosen port across reconnects so exported shell env stays valid.
 			automatic = false
 			online = time.Now()
-			worked = c.Fallback
+			if worked = c.Fallback; worked == "" {
+				c.Failed, normal = time.Time{}, true
+			}
 			held[c.RemotePort] = c.ID
-			update(Update{Phase: "online", Attempt: attempt, AgentSocket: socket, RemotePort: c.RemotePort, Fallback: c.Fallback, Session: Session{c.RemotePort, c.ID}})
+			update(Update{Phase: "online", Attempt: attempt, AgentSocket: socket, RemotePort: c.RemotePort, Fallback: c.Fallback, Failed: c.Failed, Session: Session{c.RemotePort, c.ID}})
 			logger.Info("reverse tunnel online", "relay", c.Destination, "port", c.RemotePort)
 		})
 		if ctx.Err() != nil {
@@ -289,10 +306,16 @@ func Run(ctx context.Context, c Config, logger *slog.Logger, diagnostics io.Writ
 		if err != nil {
 			msg = err.Error()
 		}
+		noAnswer := c.Fallback == "" && silent(msg)
+		// Where the normal connection has worked, the next start tries it first.
+		if noAnswer && !normal {
+			c.Failed = time.Now().UTC()
+		}
 		// A fallback that has connected is kept; the others take turns.
-		if c.Fallback == "" && silent(msg) || c.Fallback != "" && c.Fallback != worked && !forwardingFailed(err, c.RemotePort) {
+		if noAnswer || c.Fallback != "" && c.Fallback != worked && !forwardingFailed(err, c.RemotePort) {
+			last := c.Fallback
 			c.Fallback = c.nextFallback()
-			logger.Warn(FallbackMessage(c.Fallback))
+			logger.Warn(FallbackMessage(last, c.Fallback))
 		}
 		update(Update{Phase: "reconnecting", Attempt: attempt, Error: msg, RemotePort: c.RemotePort, Fallback: c.Fallback, Session: Session{c.RemotePort, held[c.RemotePort]}})
 		if !online.IsZero() && time.Since(online) > 10*time.Second {

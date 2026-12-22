@@ -28,18 +28,27 @@ type patience struct {
 	tunnel   tunnel.Config
 	deadline time.Time
 	tried    map[string]bool
+	started  bool
 }
 
 func newPatience(c tunnel.Config) *patience {
 	// The next attempt follows about a second after the last.
-	return &patience{tunnel: c, deadline: time.Now().Add(c.AttemptTime() + 2*time.Second), tried: map[string]bool{"": true}}
+	return &patience{tunnel: c, deadline: time.Now().Add(c.AttemptTime() + 2*time.Second), tried: map[string]bool{c.Fallback: true}}
 }
 
-// over also tells the user when the tunnel turns to a fallback, and why.
+// over also tells the user when the tunnel starts with a fallback or turns to
+// one, and why.
 func (p *patience) over(s Status) bool {
+	if s.Attempt == 0 { // no attempt yet, or no answer from the service
+		return time.Now().After(p.deadline)
+	}
+	if !p.started && p.tunnel.Fallback != "" {
+		fmt.Fprintln(consoleOutput, "assh: "+p.tunnel.StartMessage())
+	}
+	p.started = true
 	if s.Fallback != p.tunnel.Fallback {
+		message := "assh: " + tunnel.FallbackMessage(p.tunnel.Fallback, s.Fallback)
 		p.tunnel.Fallback = s.Fallback
-		message := "assh: " + tunnel.FallbackMessage(s.Fallback)
 		if reason := strings.Join(strings.Fields(s.LastError), " "); reason != "" {
 			message += " (" + reason + ")"
 		}

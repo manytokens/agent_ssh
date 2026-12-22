@@ -3,8 +3,13 @@ package app
 import (
 	"flag"
 	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"testing"
+
+	"agent_ssh/internal/tunnel"
 )
 
 func testFlags() *flag.FlagSet {
@@ -43,5 +48,28 @@ func TestOwnOptionValuesAndErrors(t *testing.T) {
 	}
 	if _, _, err := splitArgs(testFlags(), []string{"host", "--workdir"}); err == nil {
 		t.Fatal("accepted --workdir without a value")
+	}
+}
+
+func TestDescribeDestination(t *testing.T) {
+	program, err := exec.LookPath("ssh")
+	if err != nil {
+		t.Skip("OpenSSH unavailable")
+	}
+	config := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(config, []byte("Host alive\n ServerAliveInterval 60\n ProxyJump a,b\nHost *\n HostName relay.example\n User u\n Port 2022\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for host, want := range map[string]tunnel.Config{
+		"alive": {Destination: "u@relay.example:2022", Jump: "a,b", KeepAlive: true},
+		"plain": {Destination: "u@relay.example:2022"},
+	} {
+		got, err := describeDestination(program, []string{"-F", config, host})
+		if err != nil || got.Effective == "" || got.Destination != want.Destination || got.Jump != want.Jump || got.KeepAlive != want.KeepAlive {
+			t.Errorf("%s: %+v %v", host, got, err)
+		}
+	}
+	if _, err := describeDestination(program, []string{"-F", config, "-o", "NoSuchOption=1", "plain"}); err == nil {
+		t.Error("a wrong option is accepted")
 	}
 }

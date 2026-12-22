@@ -35,6 +35,10 @@ const ProxyVerb = "__pty_proxy"
 
 const proxyMarker = "ASSH_PTY_READY"
 
+// FallbackMemory is how long after the normal connection got no answer a start
+// begins with the fallback that worked instead. Then the network gets a new chance.
+const FallbackMemory = 24 * time.Hour
+
 func (c Config) nextFallback() string {
 	switch {
 	case c.Fallback == "" && c.Jump != "" && c.Jump != "none":
@@ -45,15 +49,39 @@ func (c Config) nextFallback() string {
 	return viaRelay
 }
 
-// FallbackMessage tells how the next attempt connects.
-func FallbackMessage(fallback string) string {
-	switch fallback {
-	case viaJump:
+// FirstFallback is the fallback for a start: the remembered one, if any.
+func (c Config) FirstFallback(remembered string) string {
+	if remembered == viaRelay {
+		return viaRelay
+	}
+	return c.nextFallback()
+}
+
+// StartMessage tells that a start uses a fallback at once, and why.
+func (c Config) StartMessage() string {
+	way := " to the relay"
+	if c.Fallback == viaJump {
+		way = " through the jump host"
+	}
+	if c.PTY {
+		return "starting with a PTY connection" + way + ", as --pty asks"
+	}
+	const minute = "2006-01-02 15:04"
+	return "starting with the PTY connection" + way + " that worked last time (the normal connection timed out at " +
+		c.Failed.Local().Format(minute) + " and is tried first again after " + c.Failed.Add(FallbackMemory).Local().Format(minute) + ")"
+}
+
+// FallbackMessage tells how the next attempt connects, after one with last.
+func FallbackMessage(last, next string) string {
+	switch {
+	case next == viaJump:
 		return "connection timed out; falling back to a PTY connection through the jump host"
-	case viaRelay:
+	case next == viaRelay && last == viaJump:
+		return "the PTY connection through the jump host did not work; trying a PTY connection to the relay"
+	case next == viaRelay:
 		return "connection timed out; falling back to a PTY connection to the relay"
 	}
-	return "the PTY fallback did not connect either; trying the normal connection again"
+	return "the PTY connection did not work; trying the normal connection"
 }
 
 // silent reports an attempt that ended because no answer came: at connecting,

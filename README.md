@@ -89,8 +89,8 @@ Exiting the relay shell stops everything: the tunnel, the embedded server and ev
   3. defines the helpers.
 
   `Last login` is not shown, and the shell is interactive rather than a login shell; `logout` and `~/.bash_logout` still work.
-- **Reconnects.** A lost tunnel is retried with backoff (1 s doubling to 30 s, with jitter). The relay port is kept, and the helpers find the new agent socket by themselves. When a computer sleeps or changes its network, the relay's sshd can hold the port for hours for the dead connection; assh ends that one sshd process, which it recognizes by an ID in its session's environment, and takes the port back. This needs `/proc` on the relay. With the default `--remote-port 0`, the first free port from 22222 to 22285 is used.
-- **PTY fallback.** Some networks drop every packet marked as low priority, and that is how an OpenSSH server marks port forwards, jumps and sessions without a terminal (`IPQoS`). The connection then falls silent soon after the login. When an attempt times out, assh prints `connection timed out; falling back to a PTY connection ...` and carries the next one, with its own encryption and host key check, inside a terminal session, whose packets have high priority: first on the last jump host (`-J` or `ProxyJump`), then on the relay itself. That host needs `nc` or Bash. What works is kept until assh ends; if nothing does, the normal connection is tried again. A drop later on is reported in `assh.log`, and `assh status --json` shows `pty_fallback`. A `ProxyCommand` of your own is used as it is, so give jump hosts with `-J`.
+- **Reconnects.** A silent connection counts as lost after about a minute, or as your own `ServerAliveInterval` and `ServerAliveCountMax` say. The tunnel is then retried with backoff (1 s doubling to 30 s, with jitter). The relay port is kept, and the helpers find the new agent socket by themselves. When a computer sleeps or changes its network, the relay's sshd can hold the port for hours for the dead connection; assh ends that one sshd process, which it recognizes by an ID in its session's environment, and takes the port back. This needs `/proc` on the relay. With the default `--remote-port 0`, the first free port from 22222 to 22285 is used.
+- **PTY fallback.** Some networks drop every packet marked as low priority, and that is how an OpenSSH server marks port forwards, jumps and sessions without a terminal (`IPQoS`). The connection then falls silent soon after the login. When an attempt times out, assh prints `connection timed out; falling back to a PTY connection ...` and carries the next one, with its own encryption and host key check, inside a terminal session, whose packets have high priority: first on the last jump host (`-J` or `ProxyJump`), then on the relay itself. That host needs `nc` or Bash. What works is kept until assh ends; if nothing does, the normal connection is tried again. assh also remembers it, for these ssh arguments, in `pty_fallback.json`: for 24 hours after the normal connection last timed out at a start, the next one begins with it and says so (`starting with the PTY connection ... that worked last time`). A normal connection that gets online ends this; delete the file to try it sooner. `--pty` begins with the PTY connection at once, without a timeout before. If the first choice fails, the other ways follow as usual. A normal connection that falls silent only later is followed by the PTY connection as well, but the next start tries the normal one first. A drop later on is reported in `assh.log`, and `assh status --json` shows `pty_fallback`. A `ProxyCommand` of your own is used as it is, so give jump hosts with `-J`.
 
 ## On the relay
 
@@ -204,6 +204,7 @@ assh --version
 | `--shell PATH` | Default shell (pwsh/powershell on Windows, bash on Linux and macOS) |
 | `--ssh PATH` | OpenSSH client to use (default `ssh` from PATH) |
 | `--no-shell` | With `assh user@relay`: start the tunnel detached, like `start` |
+| `--pty` | Begin with the [PTY fallback](#how-it-works) instead of the normal connection |
 | `--state-dir DIR` | Profile directory; one connection per profile |
 | `--allow-clipboard` | Enable `clip get/set` |
 | `--no-audit` | Do not write `audit.jsonl` |
@@ -231,6 +232,7 @@ The profile lives in `%APPDATA%\agent_ssh` on Windows, `~/.config/agent_ssh` on 
 - `audit.jsonl`
 - `processes.json`
 - `relay_session.json`, the last connection's port and ID on the relay
+- `pty_fallback.json`, the PTY fallback that worked instead of a normal connection
 - job logs under `jobs/`
 
 `assh.log` and `events.jsonl` are rotated at start once they exceed 10 MiB. Every remote operation is appended to `audit.jsonl`, rotated beyond the same size:

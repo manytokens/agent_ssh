@@ -330,6 +330,12 @@ func TestOpenSSHResolvesTunnelAndLoginArguments(t *testing.T) {
 			t.Fatalf("tunnel: missing %q in effective OpenSSH configuration:\n%s", expected, tunnel)
 		}
 	}
+	// The configuration file wins over assh's own keepalive.
+	for keepAlive, want := range map[bool]bool{false: true, true: false} {
+		if got := slices.Contains(Config{KeepAlive: keepAlive}.Args(), "ServerAliveInterval=15"); got != want {
+			t.Fatalf("own keepalive %v with KeepAlive %v", got, keepAlive)
+		}
+	}
 	if strings.Contains(tunnel, "localforward") || !strings.Contains(tunnel, "forwardagent "+strings.ToLower(agent.Endpoint)) {
 		t.Fatalf("tunnel took the login's forwards or agent:\n%s", tunnel)
 	}

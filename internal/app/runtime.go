@@ -223,6 +223,11 @@ func runContext(parent context.Context, opts Options, diagnostics io.Writer) err
 					logger.Warn("relay session not recorded", "error", err)
 				}
 			}
+			if u.Phase == "online" {
+				if err := recordFallback(opts.StateDir, opts.Tunnel.Effective, fallback{u.Fallback, u.Failed}); err != nil {
+					logger.Warn("PTY fallback not recorded", "error", err)
+				}
+			}
 			if u.Phase == "online" && status.Phase != "online" {
 				if wasOnline {
 					status.Reconnects++

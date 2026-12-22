@@ -129,20 +129,31 @@ func TestSilenceFallsBackToPTY(t *testing.T) {
 	online := `printf 'ASSH_AGENT_SOCKET /tmp/agent.1\nASSH_READY_V1\n'`
 	fail := func(message string) string { return "echo '" + message + "' >&2; exit 255" }
 	timeout := fail("Timeout, server relay not responding.")
+	earlier := time.Now().Add(-time.Hour)
 	for name, tc := range map[string]struct {
 		jump     string
 		attempts []string
 		calls    string
 		online   []string
+		start    string    // the first attempt's fallback
+		failed   time.Time // remembered with it
+		recorded string    // the failure reported at the end: none, earlier or now
 	}{
 		"kept": {"", []string{timeout, online + "; sleep 0.3; " + timeout, fail("Connection timed out during banner exchange"), online + "; exec cat"},
-			"plain relay relay relay", []string{"relay", "relay"}},
+			"plain relay relay relay", []string{"relay", "relay"}, "", time.Time{}, "now"},
 		"given up": {"", []string{online + "; sleep 0.3; " + fail("client_loop: send disconnect: Broken pipe"), timeout, fail("PTY fallback: exit status 1"), online + "; exec cat"},
-			"plain plain relay plain", []string{"", ""}},
-		"jump": {"a,b", []string{timeout, timeout, online + "; exec cat"}, "plain jump relay", []string{"relay"}},
+			"plain plain relay plain", []string{"", ""}, "", time.Time{}, "none"},
+		"jump": {"a,b", []string{timeout, timeout, online + "; exec cat"}, "plain jump relay", []string{"relay"}, "", time.Time{}, "now"},
+		// A start from memory does not renew it; only the normal connection does.
+		"remembered":            {"a", []string{online + "; sleep 0.3; " + timeout, online + "; exec cat"}, "relay relay", []string{"relay", "relay"}, viaRelay, earlier, "earlier"},
+		"remembered, jump gone": {"a", []string{fail("PTY fallback: exit status 1"), online + "; exec cat"}, "jump relay", []string{"relay"}, viaJump, earlier, "earlier"},
+		"remembered, healed":    {"", []string{timeout, online + "; exec cat"}, "relay plain", []string{""}, viaRelay, earlier, "none"},
+		"remembered, both fail": {"", []string{timeout, timeout, online + "; exec cat"}, "relay plain relay", []string{"relay"}, viaRelay, earlier, "now"},
+		"requested":             {"a", []string{online + "; exec cat"}, "jump", []string{"jump"}, viaJump, time.Time{}, "none"},
+		// The normal connection works here, so the next start begins with it.
+		"silent later": {"", []string{online + "; sleep 0.3; " + timeout, online + "; exec cat"}, "plain relay", []string{"", "relay"}, "", time.Time{}, "none"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
 			dir := t.TempDir()
 			script := "#!/bin/sh\ncd '" + dir + "'\ncase \"$*\" in *" + ProxyVerb + "*%h\\ %p*) echo jump;; *" + ProxyVerb + "*) echo relay;; *) echo plain;; esac >> calls\ncase \"$(wc -l < calls | tr -d ' ')\" in\n"
 			for i, attempt := range tc.attempts {
@@ -151,12 +162,17 @@ func TestSilenceFallsBackToPTY(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte(script+"esac\n"), 0700); err != nil {
 				t.Fatal(err)
 			}
+			// Only now: a program that another test starts meanwhile would inherit
+			// the open script, which cannot be executed then ("text file busy").
+			t.Parallel()
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			var fallbacks []string
-			c := Config{SSH: filepath.Join(dir, "ssh"), Proxy: "assh", Jump: tc.jump, SSHArgs: []string{"relay"}, ConnectTimeout: 5}
+			var failed time.Time
+			c := Config{SSH: filepath.Join(dir, "ssh"), Proxy: "assh", Jump: tc.jump, SSHArgs: []string{"relay"}, ConnectTimeout: 5, Fallback: tc.start, Failed: tc.failed}
 			err := Run(ctx, c, slog.New(slog.NewTextHandler(io.Discard, nil)), io.Discard, func(u Update) {
 				if u.Phase == "online" {
+					failed = u.Failed
 					if fallbacks = append(fallbacks, u.Fallback); len(fallbacks) == len(tc.online) {
 						cancel()
 					}
@@ -165,6 +181,15 @@ func TestSilenceFallsBackToPTY(t *testing.T) {
 			calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
 			if got := strings.Join(strings.Fields(string(calls)), " "); err != nil || got != tc.calls || !slices.Equal(fallbacks, tc.online) {
 				t.Fatalf("%v %q %q", err, got, fallbacks)
+			}
+			recorded := "none"
+			if failed.Equal(earlier) {
+				recorded = "earlier"
+			} else if time.Since(failed) < time.Minute {
+				recorded = "now"
+			}
+			if recorded != tc.recorded {
+				t.Fatalf("normal connection failed at %v, want %s", failed, tc.recorded)
 			}
 		})
 	}

@@ -52,6 +52,7 @@ assh options (long names; everything else is for OpenSSH):
   --shell PATH        Default: pwsh/powershell on Windows, bash on Linux and macOS
   --ssh PATH          Native OpenSSH executable (default ssh)
   --no-shell          With connect: detach a persistent tunnel, like start
+  --pty               Start with the PTY fallback, not with the normal connection
   --connect-timeout N SSH connect timeout in seconds (default 10)
   --allow-clipboard   Enable text clipboard tools (default off)
   --no-audit          Do not record operations in state-dir/audit.jsonl
@@ -116,6 +117,7 @@ func Main(args []string) error {
 	remotePort := fs.Int("remote-port", 0, "relay loopback port (0: automatic)")
 	timeout := fs.Int("connect-timeout", 10, "connect timeout in seconds")
 	noShell := fs.Bool("no-shell", false, "do not open an interactive shell")
+	pty := fs.Bool("pty", false, "start with a PTY connection, for a network that drops the normal one")
 	allowClipboard := fs.Bool("allow-clipboard", false, "allow text clipboard tools")
 	noAudit := fs.Bool("no-audit", false, "do not write state-dir/audit.jsonl")
 	eventsFile := fs.String("events-file", "", "JSONL connection events (default state-dir/events.jsonl)")
@@ -265,7 +267,7 @@ func Main(args []string) error {
 	if verb == "login" {
 		return plainLogin(*sshPath, positionals)
 	}
-	destination, jump, effective, err := describeDestination(*sshPath, positionals)
+	tc, err := describeDestination(*sshPath, positionals)
 	if err != nil {
 		return err
 	}
@@ -276,7 +278,13 @@ func Main(args []string) error {
 	if err != nil {
 		return err
 	}
-	tc := tunnel.Config{Proxy: exe, SSH: *sshPath, Destination: destination, SSHArgs: positionals, Jump: jump, Effective: effective, RemotePort: *remotePort, ConnectTimeout: *timeout, Forwards: forwards}
+	tc.Proxy, tc.SSH, tc.SSHArgs, tc.RemotePort, tc.ConnectTimeout = exe, *sshPath, positionals, *remotePort, *timeout
+	tc.Forwards, tc.PTY = forwards, *pty
+	if last := readFallbacks(*dir)[tc.Effective]; last.current() {
+		tc.Fallback, tc.Failed = tc.FirstFallback(last.Fallback), last.Failed
+	} else if *pty {
+		tc.Fallback = tc.FirstFallback("")
+	}
 	*shell, err = localssh.ResolveShell(*shell)
 	if err != nil {
 		return err
@@ -370,10 +378,11 @@ func plainLogin(sshPath string, args []string) error {
 
 // describeDestination asks OpenSSH to evaluate the arguments (ssh -G), so
 // mistakes surface as OpenSSH's own error before any connection starts, and
-// returns user@host[:port] for status output, the jump hosts, and a digest of
-// the effective configuration. assh's sessions run their own RemoteCommand; a placeholder
-// lets OpenSSH reject a command-line command.
-func describeDestination(sshPath string, args []string) (destination, jump, digest string, err error) {
+// returns what the tunnel needs of them: user@host[:port] for status output, the
+// jump hosts, whether the user has set keepalives, and a digest of the effective
+// configuration. assh's sessions run their own RemoteCommand; a placeholder lets
+// OpenSSH reject a command-line command.
+func describeDestination(sshPath string, args []string) (c tunnel.Config, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, sshPath, append([]string{"-G", "-o", "RemoteCommand=:"}, args...)...)
@@ -381,11 +390,11 @@ func describeDestination(sshPath string, args []string) (destination, jump, dige
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
 		if message := strings.TrimSpace(stderr.String()); message != "" {
-			return "", "", "", fmt.Errorf("ssh: %s", message)
+			return c, fmt.Errorf("ssh: %s", message)
 		}
-		return "", "", "", fmt.Errorf("ssh -G: %w", err)
+		return c, fmt.Errorf("ssh -G: %w", err)
 	}
-	digest = fmt.Sprintf("%x", sha256.Sum256(stdout.Bytes()))
+	c.Effective = fmt.Sprintf("%x", sha256.Sum256(stdout.Bytes()))
 	values := map[string]string{}
 	for _, line := range strings.Split(stdout.String(), "\n") {
 		key, value, _ := strings.Cut(strings.TrimSpace(line), " ")
@@ -394,16 +403,19 @@ func describeDestination(sshPath string, args []string) (destination, jump, dige
 		}
 	}
 	if values["hostname"] == "" {
-		return strings.Join(args, " "), "", digest, nil
+		c.Destination = strings.Join(args, " ")
+		return c, nil
 	}
-	destination = values["hostname"]
+	c.Destination, c.Jump = values["hostname"], values["proxyjump"]
 	if values["user"] != "" {
-		destination = values["user"] + "@" + destination
+		c.Destination = values["user"] + "@" + c.Destination
 	}
 	if port := values["port"]; port != "" && port != "22" {
-		destination += ":" + port
+		c.Destination += ":" + port
 	}
-	return destination, values["proxyjump"], digest, nil
+	interval := values["serveraliveinterval"]
+	c.KeepAlive = interval != "" && interval != "0"
+	return c, nil
 }
 
 // loginContext runs native ssh directly on this terminal, exactly as a plain
@@ -448,6 +460,9 @@ func start(opts Options) error {
 	}
 	args := []string{"run", "--state-dir", opts.StateDir, "--workdir", opts.WorkDir, "--shell", opts.Shell, "--ssh", opts.Tunnel.SSH,
 		"--remote-port", fmt.Sprint(opts.Tunnel.RemotePort), "--connect-timeout", fmt.Sprint(opts.Tunnel.ConnectTimeout)}
+	if opts.Tunnel.PTY {
+		args = append(args, "--pty")
+	}
 	if opts.AllowClipboard {
 		args = append(args, "--allow-clipboard")
 	}

@@ -89,7 +89,8 @@ Exiting the relay shell stops everything: the tunnel, the embedded server and ev
   3. defines the helpers.
 
   `Last login` is not shown, and the shell is interactive rather than a login shell; `logout` and `~/.bash_logout` still work.
-- **Reconnects.** A lost tunnel is retried with backoff (1 s doubling to 30 s, with jitter). The relay port is kept, and the helpers find the new agent socket by themselves. With the default `--remote-port 0`, the first free port from 22222 to 22285 is used.
+- **Reconnects.** A lost tunnel is retried with backoff (1 s doubling to 30 s, with jitter). The relay port is kept, and the helpers find the new agent socket by themselves. When a computer sleeps or changes its network, the relay's sshd can hold the port for hours for the dead connection; assh ends that one sshd process, which it recognizes by an ID in its session's environment, and takes the port back. This needs `/proc` on the relay. With the default `--remote-port 0`, the first free port from 22222 to 22285 is used.
+- **PTY fallback.** Some networks drop every packet marked as low priority, and that is how an OpenSSH server marks port forwards, jumps and sessions without a terminal (`IPQoS`). The connection then falls silent soon after the login. When an attempt times out, assh prints `connection timed out; falling back to a PTY connection ...` and carries the next one, with its own encryption and host key check, inside a terminal session, whose packets have high priority: first on the last jump host (`-J` or `ProxyJump`), then on the relay itself. That host needs `nc` or Bash. What works is kept until assh ends; if nothing does, the normal connection is tried again. A drop later on is reported in `assh.log`, and `assh status --json` shows `pty_fallback`. A `ProxyCommand` of your own is used as it is, so give jump hosts with `-J`.
 
 ## On the relay
 
@@ -108,6 +109,8 @@ The login shell defines `assh` and `asscp`, plus these variables. Agents started
 
 The tunnel's agent socket changes when the tunnel reconnects. Before each call, the helpers look it up in the environment of the tunnel's session process on the relay (Linux `/proc`; only your own processes are readable) and update `ASSH_AGENT_SOCKET`. Programs that use `ASSH_SSH_COMMAND` directly read `ASSH_AGENT_SOCKET` from their own environment; after a reconnect, run `__assh_agent` first (it is exported to child Bash shells) or go through the `assh` function. Without `/proc`, the socket from login time is used.
 
+`assh fs`, `info`, `status`, `job` and the other queries do not read stdin, so they are safe inside `while read` loops. `run` and `bash` pass stdin on to the script. Without a terminal, a bare `assh` or `assh bash` runs the script it gets on stdin.
+
 Calls from one shell share a single SSH connection through OpenSSH ControlMaster. The control socket goes in `$XDG_RUNTIME_DIR` when that directory is yours and short enough for a socket path; `ASSH_NO_MUX=1` disables sharing. Processes outside this shell can use the `relay_command` printed by `status`. Re-read it after a reconnect, because the agent socket changes.
 
 ### Tools
@@ -115,6 +118,7 @@ Calls from one shell share a single SSH connection through OpenSSH ControlMaster
 | Command | Purpose |
 | --- | --- |
 | `assh run [--timeout 30s] [--json] [--cwd DIR] 'script'` | Run a script: PowerShell on Windows, bash on Linux and macOS |
+| `assh < FILE` | Run a script from a file on the relay, up to 16 MiB |
 | `assh bash [-lc 'script']` | Git Bash on Windows (never the WSL `bash.exe` shim), native bash elsewhere |
 | `assh wsl [-d DISTRO] [-u USER] [--cwd DIR] -- ARGS` | Run inside WSL (Windows only) |
 | `assh put SRC DEST` / `assh get SRC DEST` | Verified, resumable file or directory transfer |
@@ -131,24 +135,34 @@ Calls from one shell share a single SSH connection through OpenSSH ControlMaster
 | `assh help`, `assh capabilities --json` | Discovery |
 | `asscp SRC DEST` | `scp` with the right port, host key and drive-path conversion |
 
-On the relay, `assh -N -L 127.0.0.1:8080:127.0.0.1:3000` and `assh -N -R ...` forward ports to and from your computer. Any other first argument is passed to `ssh` as is, so `assh 'Get-Process'` runs a plain exec.
+On the relay, `assh -N -L 127.0.0.1:8080:127.0.0.1:3000` and `assh -N -R ...` forward ports to and from your computer. To end one that a script started in the background by its `$!`, start it as `eval "exec $ASSH_SSH_COMMAND -N ..." &`: `assh` is a shell function, and `$!` would be the shell around `ssh`. Any other first argument is passed to `ssh` as is, so `assh 'Get-Process'` runs a plain exec. Plain `ssh host < script` opens a terminal, as OpenSSH asks for a login shell; end such a script with `exit`, or use `assh < script`.
 
 ### Execution
 
-On Linux and macOS, scripts run as `bash -c`, and exit codes and timeouts work as usual; process groups end whole trees. The rest of this section describes Windows.
+On every system:
 
-- **PowerShell setup.** Scripts run as a fresh `pwsh -NoProfile -NonInteractive` with UTF-8 I/O and `$ErrorActionPreference='Stop'`. The script travels in a temporary file that is deleted once read, so length is unlimited, and syntax errors report your own line and column.
+- **One argument.** `run` and `job start` take the script as one quoted argument. Separate arguments have lost their quoting, so they are joined only when all of them are plain words (`assh run git status`); anything else is refused.
+- **Script length.** One relay argument holds about 96 KB of script. Pipe a longer one: `assh < FILE`.
+- **Exit code.** It is that of the script. A script ended by a signal gives 128 plus the signal number, a timeout 124.
+- **Background processes.** A command ends with its script. A process the script leaves behind does not change the exit code, and it is ended about 2 seconds later; use `job start` for one that should stay.
+- **Closed output.** `assh run ... | head -1` stops the script once `head` is done.
+
+On Linux and macOS, scripts run as `bash -c`, and process groups end whole trees. The rest of this section describes Windows.
+
+- **PowerShell setup.** Scripts run as a fresh `pwsh -NoProfile -NonInteractive` with UTF-8 I/O and `$ErrorActionPreference='Stop'`. The script travels in a temporary file that is deleted once read, so the Windows command-line limit does not apply, and syntax errors report your own line and column. Standard input is for programs in the script and `[Console]::In`; `$input` is empty.
 - **Exit code.** An explicit `exit N` wins. Otherwise the last statement decides: a failing native command passes its `$LASTEXITCODE`, a failing cmdlet gives 1, and success gives 0. Codes are signed, so `exit -1` is -1.
 - **`--json`.** Returns `stdout`, `stderr`, `exit_code`, `duration`, `timed_out` and `truncated`, keeping the last 4 MiB per stream. Non-UTF-8 output adds `binary` and a byte-exact `stdout_base64`.
 - **Timeouts and kills.** `--timeout`, `job kill`, `session close` and a dropped client end the whole process tree. That includes processes started by a Microsoft Store `pwsh.exe`, which escape the job object. If assh itself is killed, the next start ends the processes it recorded in `processes.json`, matched by PID and creation time.
-- **Sessions.** A multi-line `session send` gets the blank line that PowerShell needs to run the block.
+- **Sessions.** A multi-line `session send` gets the blank line that PowerShell needs to run the block. `session read` returns the whole retained output; `--offset N` starts at a position, and `--new` returns only what earlier `--new` reads have not, for example `assh session read ID --new --wait 2s`.
 - **No translation.** Scripts are not translated between PowerShell and Bash.
 
 ### Files and paths
 
 - **Tool paths.** On Windows, `put/get/sync/fs` accept `D:/x`, `/D:/x` and `/d/x`. Relative paths start at `--workdir`, which defaults to the directory assh was started in.
 - **SFTP paths.** For a Windows computer, plain SFTP and `scp` understand drives only as `/D:/x`. `asscp` converts `D:/x`, `D:\x` and `/d/x` for you; raw `scp`, `sftp` and `$ASSH_SCP_COMMAND` do not.
-- **How transfers work.** Files move in 1 MiB SHA256-checked blocks through a `.part` file, which is renamed once the whole file verifies. Interrupted transfers resume, an identical target is left untouched, and directories stream as tar. All RPCs of one transfer share one SSH connection, and failed connections are retried.
+- **How transfers work.** Files move in 1 MiB SHA256-checked blocks through a `.assh-part` file next to the target, which is renamed once the whole file verifies. Small files go in one request, and a directory's small changed files in one tar stream. An identical target is left untouched. All requests of one transfer share one SSH connection.
+- **Interruptions.** A transfer waits up to 2 minutes for the tunnel to reconnect and continues with the blocks it has. An upload whose client is gone gives its target free after 10 seconds without a request, so running the same command again resumes it.
+- **Targets.** A replaced file keeps its permissions and, where possible, its owner; a new one gets the permissions of the source. An upload follows a symbolic link at its target, as `cp` and `scp` do; a download refuses one. Directory transfers refuse trees that contain symbolic links, unless they are excluded.
 - **Names Windows would mangle are refused:** a `:` (alternate data stream), `*?"<>|`, a trailing dot or space, and device names such as `CON` or `nul.txt`.
 - **`sync`.** It honours the source `.gitignore` and `--exclude` patterns, including `*`, `?`, `**`, `!`, anchors, character classes and escapes. `--text` converts CRLF to LF; otherwise bytes are kept exactly.
 
@@ -158,6 +172,7 @@ On Linux and macOS, scripts run as `bash -c`, and exit codes and timeouts work a
 
 - **Concurrency:** calls run concurrently.
 - **Output:** each stream is capped at 8 MiB and flagged `truncated`. `stdout_base64` is present only for binary output.
+- **Arguments:** names a tool does not list in its schema are refused, not ignored. Command options such as `--timeout` or `--cwd` go in `argv`.
 - **`put`:** requires `stdin_base64`.
 - **Cancellation:** a cancelled call is killed and, per the spec, not answered.
 
@@ -199,10 +214,10 @@ assh --version
 
 assh takes only its own long options (above; `--name` or `-name`). Every other argument goes to `ssh` unchanged and in its original order: `-J`, `-L`, `-R`, `-D`, `-A`, `-v`, `-p`, `-i`, `-F`, `-o` and any option a future OpenSSH adds. assh does not check them. Before connecting, it lets `ssh -G` evaluate them, so a mistake stops assh at once with OpenSSH's own message. Everything after `--` also goes to OpenSSH.
 
-assh runs up to three `ssh` processes, and they receive these arguments differently:
+assh runs two `ssh` processes, and they receive these arguments differently:
 
 - **Interactive login: all of them.** So `-L`/`-R`/`-D` forwards live as long as the login, `-A` forwards your own agent to the relay shell, and `-v` shows OpenSSH's debug output. assh only adds `-tt` and its session command, which it passes as `RemoteCommand`. A remote command given after the destination is therefore rejected by OpenSSH.
-- **Background tunnel and health probe: the connection options only**, such as jump host, port, user, identity, config, ciphers, `-o` options, `-v`. Options that belong to a session are skipped: forwards, `-A`/`-a`, `-N`, `-f`, `-t`/`-T`, `-W`, `-O`, `-M`/`-S`, `-q`, `-E`/`-y`, X11, and session-level `-o` options such as `LocalForward` or `RequestTTY`. Options assh does not know are passed on. The tunnel always forwards assh's in-memory agent, never yours.
+- **Background tunnel: the connection options only**, such as jump host, port, user, identity, config, ciphers, `-o` options, `-v`. Options that belong to a session are skipped: forwards, `-A`/`-a`, `-N`, `-f`, `-t`/`-T`, `-W`, `-O`, `-M`/`-S`, `-q`, `-E`/`-y`, X11, and session-level `-o` options such as `LocalForward` or `RequestTTY`. Options assh does not know are passed on. The tunnel always forwards assh's in-memory agent, never yours.
 - **Without a login** (`start`, `run`, `--no-shell`), the tunnel is the only connection, so it also takes the `-L`/`-R`/`-D` forwards (and the matching `-o` options).
 
 One limit comes from OpenSSH itself: forwards written in `~/.ssh/config` cannot be removed for a single connection (`ClearAllForwardings` would also remove assh's own `-R`). The background tunnel opens them too, and the login then reports `Address already in use` for those ports. The forwards still work, through the tunnel. To give them to the login alone, put them on the command line or under a separate `Host` alias.
@@ -215,9 +230,10 @@ The profile lives in `%APPDATA%\agent_ssh` on Windows, `~/.config/agent_ssh` on 
 - `events.jsonl` with connection state changes
 - `audit.jsonl`
 - `processes.json`
+- `relay_session.json`, the last connection's port and ID on the relay
 - job logs under `jobs/`
 
-Every remote operation is appended to `audit.jsonl`, rotated beyond 10 MiB:
+`assh.log` and `events.jsonl` are rotated at start once they exceed 10 MiB. Every remote operation is appended to `audit.jsonl`, rotated beyond the same size:
 
 - connects and disconnects
 - each tool call with its arguments truncated to 512 bytes
@@ -236,7 +252,7 @@ Each entry carries the exit code, error and duration. Input data is never logged
 
 - No Windows service, start-at-boot or self-update. A crashed or logged-off session does not restart itself.
 - Jobs and sessions end with the service that owns them and are not resumed after a restart.
-- Directory transfers are committed file by file, not atomically. ACLs, owners and modes are not preserved.
+- Directory transfers are committed file by file, not atomically. ACLs and the source's owners are not transferred.
 - Legacy `scp -O` is not supported. Use the default SFTP mode.
 
 ## Development

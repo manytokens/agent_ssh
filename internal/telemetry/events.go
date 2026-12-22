@@ -32,7 +32,8 @@ type Events struct {
 }
 
 func NewEvents(parent context.Context, path, webhook string, logger *slog.Logger) (*Events, error) {
-	ctx, cancel := context.WithCancel(parent)
+	// The last events are sent while the service stops, after parent has ended.
+	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
 	e := &Events{cancel: cancel, queue: make(chan []byte, 64), done: make(chan struct{}), logger: logger}
 	if path != "" {
 		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
@@ -50,7 +51,10 @@ func NewEvents(parent context.Context, path, webhook string, logger *slog.Logger
 			select {
 			case <-ctx.Done():
 				return
-			case b := <-e.queue:
+			case b, ok := <-e.queue:
+				if !ok {
+					return
+				}
 				if webhook == "" {
 					continue
 				}
@@ -93,11 +97,16 @@ func (e *Events) Emit(v Event) {
 		e.logger.Warn("event webhook queue full")
 	}
 }
+
+// Close allows a few seconds for queued webhook events. No Emit may follow.
 func (e *Events) Close() error {
-	e.cancel()
-	<-e.done
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	close(e.queue)
+	timer := time.AfterFunc(3*time.Second, e.cancel)
+	defer timer.Stop()
+	<-e.done
+	e.cancel()
 	if e.file != nil {
 		return e.file.Close()
 	}

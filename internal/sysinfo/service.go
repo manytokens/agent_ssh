@@ -102,7 +102,7 @@ func (s *Service) Handle(ctx context.Context, args []string, in io.Reader, out, 
 				continue
 			}
 			family, kind := "ipv4", "tcp"
-			if c.Family == 23 || c.Family == 10 { // AF_INET6 on Windows, Linux
+			if c.Family == 23 || c.Family == 10 || c.Family == 30 { // AF_INET6 on Windows, Linux, macOS
 				family = "ipv6"
 			}
 			if c.Type == 2 { // SOCK_DGRAM

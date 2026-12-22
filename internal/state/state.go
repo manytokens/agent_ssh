@@ -79,7 +79,11 @@ func Init(dir string) error {
 		if err != nil {
 			return err
 		}
-		if err := os.WriteFile(keyPath, pem.EncodeToMemory(block), 0600); err != nil {
+		// A partly written key would keep the profile from ever starting again.
+		if err := os.WriteFile(keyPath+".tmp", pem.EncodeToMemory(block), 0600); err != nil {
+			return err
+		}
+		if err := os.Rename(keyPath+".tmp", keyPath); err != nil {
 			return err
 		}
 	} else if err != nil {

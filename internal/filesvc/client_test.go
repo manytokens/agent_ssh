@@ -372,7 +372,7 @@ else:
     (links/'.gitignore').write_text('venv/\n!venv/keep\n');assert c.sync(str(links),'links')['files']==2
     os.symlink('venv',links/'bad')
     try: c.sync(str(links),'links')
-    except RuntimeError as e: assert 'links/bad' in str(e)
+    except RuntimeError as e: assert os.path.join('links','bad') in str(e),e
     else: raise AssertionError('followed a symlink')
 # Unreadable directories are an error, not silently missing.
 if os.name!='nt' and os.geteuid():

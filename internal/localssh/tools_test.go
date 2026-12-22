@@ -152,7 +152,11 @@ func TestAgentToolsOverAuthenticatedSSH(t *testing.T) {
 	}
 	plain.Close()
 	// Every connection, tool call and plain exec is in the audit log.
-	logged, _ := os.ReadFile(filepath.Join(dir, "audit.jsonl"))
+	// The entry of a command follows its exit status.
+	var logged []byte
+	for end := time.Now().Add(5 * time.Second); !bytes.Contains(logged, []byte(`"kind":"exec"`)) && time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		logged, _ = os.ReadFile(filepath.Join(dir, "audit.jsonl"))
+	}
 	kinds := map[string]bool{}
 	for _, line := range strings.Split(strings.TrimSpace(string(logged)), "\n") {
 		var e audit.Entry

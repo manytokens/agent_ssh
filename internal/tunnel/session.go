@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"agent_ssh/internal/filesvc"
 	"agent_ssh/internal/toolrpc"
@@ -351,14 +352,30 @@ func (c Config) AgentHint() string {
 // hosts and verbosity mean exactly what they mean to ssh. The session command
 // starts an interactive Bash whose rcfile is LoginRC, carried compressed
 // inside the command. Bash 3 needs a regular rcfile; that temporary file
-// deletes itself before profiles or prompts run.
+// deletes itself before profiles or prompts run. A login that can be repeated
+// (LoginID) also gets the tunnel's timeouts where the user has set none.
 func (c Config) LoginArgs() []string {
-	args := append([]string{"-tt"}, remoteCommand(c.LoginCommand())...)
-	if c.Fallback == "" {
-		return append(args, c.SSHArgs...)
+	if c.LoginID != "" {
+		c.ConnectTimeout *= 2 // the relay is there, and nothing else is tried
 	}
-	user, _ := c.without(isJump)
-	return append(append(args, c.proxyArgs()...), user...)
+	args := append([]string{"-tt"}, remoteCommand(c.LoginCommand())...)
+	args = append(args, c.proxyArgs()...)
+	user, open := c.without(isJump)
+	if c.Fallback == "" {
+		user = c.SSHArgs
+	}
+	if c.LoginID == "" {
+		return append(args, user...)
+	}
+	// Only a login that notices the loss of its connection can be repeated.
+	defaults := []string{"-o", fmt.Sprintf("ConnectTimeout=%d", c.connectTimeout())}
+	if !c.KeepAlive {
+		defaults = append(defaults, "-o", "ServerAliveInterval=15")
+	}
+	if !open {
+		return append(append(args, defaults...), user...)
+	}
+	return append(append(args, user...), defaults...)
 }
 
 // loginProfile makes the rcfile behave like a login: sshd shows no MOTD for a
@@ -382,8 +399,66 @@ func (c Config) LoginRC() string {
 	if c.Welcome != "" {
 		welcome = shellQuote(c.Welcome)
 	}
-	return loginProfile + c.RelayShellScript() + "\nprintf %s " + welcome + "\n"
+	rc := loginProfile + c.RelayShellScript() + "\nprintf %s " + welcome + "\n"
+	if c.Return != nil {
+		rc += withoutComments(returnScript) + fmt.Sprintf("__assh_return %d %d\nunset -f __assh_return __assh_tmux\n", int(c.Return.Lost.Seconds()), int(c.Return.Began.Seconds()))
+	}
+	return rc
 }
+
+// Return tells how long ago the last login lost its connection, at least, and
+// how long ago it began.
+type Return struct{ Lost, Began time.Duration }
+
+// returnScript attaches the session of screen or tmux in which the last login
+// was when its connection was lost.
+const returnScript = `__assh_tmux() { echo 'assh: returning to your tmux session'; tmux attach -t "$1"; }
+__assh_return() {
+  local f g t n s v tty id='' now since old='' tries=1
+  printf -v now '%(%s)T' -1 2>/dev/null || now=$(date +%s)
+  since=$((now-$1))
+  # The relay may not have noticed the loss. Then the last login is still there,
+  # and its terminal tells the session. That program is detached, not ended.
+  for f in /proc/[0-9]*; do
+    [ -O "$f" ] && [ "$f" != "/proc/$$" ] && { read -r v v v s v v t v <"$f/stat" && read -r v <"/proc/$s/comm"; } 2>/dev/null && [[ $v == sshd* ]] || continue
+    while IFS= read -r -d '' v; do
+      [ "$v" != "ASSH_LOGIN_ID=$ASSH_LOGIN_ID" ] || old+=" $t:$(readlink "$f/fd/0")"
+    done 2>/dev/null <"$f/environ"
+  done
+  if [ -n "$old" ]; then
+    since=$((now-1)) n=0 tries=20
+    for v in $old; do
+      t=${v%%:*} tty=${v#*:}
+      while read -r s g; do
+        [ "$s" != "$tty" ] || { tmux detach-client -t "$tty"; id=$g; }
+      done < <(tmux list-clients -F '#{client_tty} #{session_id}' 2>/dev/null)
+      for g in /proc/[0-9]*/stat; do
+        { read -r s f v v v v v <"$g"; } 2>/dev/null && [ "$f" = '(screen)' ] && [ "${v%% *}" = "$t" ] && kill -HUP "$s" && n=1
+      done
+    done
+    [ -z "$id" ] || { __assh_tmux "$id"; return; }
+    [ $n = 1 ] || return
+  fi
+  # The socket of a session of screen is executable while somebody is in it, and
+  # its time is that of the last change of this.
+  g=$(screen -ls 2>/dev/null | tr -d '\r' | sed -n 's/.* Sockets\{0,1\} in \(.*\)\.$/\1/p')
+  while [ -n "$g" ] && [ $tries -gt 0 ]; do
+    for f in "$g"/*; do
+      [ -S "$f" ] && [ ! -x "$f" ] && t=$(stat -c %Y "$f" 2>/dev/null) && [ "$t" -ge "$since" ] && since=$t id=${f##*/}
+    done
+    [ -z "$id" ] || { printf 'assh: returning to your screen session %s\n' "${id#*.}"; screen -r "$id"; return; }
+    tries=$((tries-1))
+    [ $tries = 0 ] || sleep 0.1
+  done
+  [ -z "$old" ] || return
+  # tmux does not tell when a session was left, only when it was entered.
+  since=$((now-$2))
+  while read -r n t s; do
+    [ "$n" = 0 ] && [ "$t" -ge "$since" ] && since=$t id=$s
+  done < <(tmux list-sessions -F '#{session_attached} #{session_last_attached} #{session_id}' 2>/dev/null)
+  [ -z "$id" ] || __assh_tmux "$id"
+}
+`
 
 // LoginCommand is the remote command of the interactive login. The relay's
 // login shell may be any POSIX sh; Bash itself provides <(...). Without the
@@ -405,7 +480,11 @@ else
   exec 9< <(__assh_decode)
   exec bash --rcfile /dev/fd/9 -i
 fi`
-	return "command -v bash >/dev/null && command -v base64 >/dev/null && command -v gzip >/dev/null || " +
+	id := ""
+	if c.LoginID != "" {
+		id = "export ASSH_LOGIN_ID=" + c.LoginID + "; "
+	}
+	return id + "command -v bash >/dev/null && command -v base64 >/dev/null && command -v gzip >/dev/null || " +
 		"{ echo 'assh: the relay needs bash, base64 and gzip for the assh environment; starting a plain shell' >&2; exec \"${SHELL:-/bin/sh}\" -l; }; " +
 		"exec bash -c " + shellQuote(bootstrap)
 }

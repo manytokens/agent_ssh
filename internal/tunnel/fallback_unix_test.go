@@ -48,7 +48,7 @@ func TestProxyPassesBytesThroughTerminal(t *testing.T) {
 	defer cancel()
 	in, input := io.Pipe()
 	output, out := io.Pipe()
-	diagnostics := &tail{out: io.Discard}
+	diagnostics := &Tail{Out: io.Discard}
 	done := make(chan error, 1)
 	go func() { done <- RunProxy(ctx, args, in, out, diagnostics); out.Close() }()
 	go input.Write(want)

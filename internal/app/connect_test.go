@@ -33,10 +33,9 @@ func TestPatienceAnnouncesAndAwaitsFallback(t *testing.T) {
 	if out.String() != want {
 		t.Fatalf("%q", out.String())
 	}
-	// The preferred way can change between attempts.
+	// After a lost connection, only what is new is told, and there is no limit.
 	out.Reset()
-	p = newPatience(tunnel.Config{ConnectTimeout: 10, Fallback: "jump"}, &display{out: &out})
-	p.started = true
+	p = p.again(Status{Attempt: 1, Phase: "online"})
 	for _, s := range []Status{{Attempt: 1, Phase: "online", Fallback: "jump"}, {Attempt: 2, Phase: "online"}, {Attempt: 2, Phase: "online"}, {Attempt: 2, Phase: "reconnecting", Fallback: "jump", LastError: "exit status 255: Timeout, server relay\r\nnot responding."},
 		{Attempt: 3, Phase: "connecting", Fallback: "jump"}, {Attempt: 3, Phase: "reconnecting", LastError: "x"}, {Attempt: 4, Beside: []string{"jump"}}} {
 		if p.over(s) {

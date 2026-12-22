@@ -93,9 +93,47 @@ func TestRace(t *testing.T) {
 	}
 }
 
+// A probe is answered at once by a connection that works. One that does not
+// answer is given up, although its ssh has not noticed anything.
+func TestProbe(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "ssh")
+	if err := os.WriteFile(script, []byte(fakeSSH+"*) online; read -r l; echo \"$l\"; read -r l; echo \"$l\"; exec sleep 60;;\nesac\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("", func(t *testing.T) {
+		t.Parallel()
+		probe := make(chan struct{}, 1)
+		answers := 0
+		c := Config{SSH: script, SSHArgs: []string{"relay"}, ConnectTimeout: 2, RemotePort: 22222, Probe: probe, RoundTrip: func(time.Duration) { answers++; probe <- struct{}{} }}
+		start := time.Now()
+		err := once(context.Background(), c, io.Discard, func(string) {})
+		if took := time.Since(start); err == nil || !silent(err.Error()) || answers != 2 || took < c.ProbeTime() || took > c.ProbeTime()+5*time.Second {
+			t.Fatalf("%v, %d answers, %s", err, answers, took)
+		}
+	})
+}
+
 func TestFellSilent(t *testing.T) {
 	const timeout = "Timeout, server relay not responding."
 	if !fellSilent(timeout, time.Minute) || fellSilent(timeout, time.Hour) || fellSilent("Connection reset", time.Minute) {
 		t.Fatal("wrong preference after a lost connection")
+	}
+}
+
+func TestLost(t *testing.T) {
+	const closed = "Connection to relay closed.\r\n"
+	for messages, want := range map[string]string{
+		closed: "", "": "",
+		"Connection to relay closed by remote host.\r\n" + closed:                                                              "Connection to relay closed by remote host.",
+		"banner\r\nTimeout, server relay not responding.\r\n":                                                                  "Timeout, server relay not responding.",
+		"Read from remote host relay: Connection reset by peer\r\n" + closed + "client_loop: send disconnect: Broken pipe\r\n": "Read from remote host relay: Connection reset by peer",
+		"ssh: connect to host relay port 22: Connection timed out\r\n":                                                         "ssh: connect to host relay port 22: Connection timed out",
+		"channel 3: open failed: connect failed: Connection refused\r\n" + closed:                                              "",
+		"user@relay: Permission denied (publickey,password).\r\n":                                                              "",
+		"The line timed out yesterday.\r\n1\r\n2\r\n3\r\n" + closed:                                                            "",
+	} {
+		if got := Lost(messages); got != want || Unconnected(got) != strings.HasPrefix(want, "ssh: connect") {
+			t.Errorf("%q: %q", messages, got)
+		}
 	}
 }

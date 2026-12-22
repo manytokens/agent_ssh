@@ -109,6 +109,34 @@ func fellSilent(message string, online time.Duration) bool {
 	return silent(message) && online < 10*time.Minute
 }
 
+// Lost returns the message with which a login's ssh told, on its standard error,
+// that it has lost the connection or got none, or nothing if the login ended in
+// another way. The exit status 255 alone does not tell: the relay's shell can
+// end with it, and so does ssh for the escape sequence "~.", but then the last
+// message is just "Connection to HOST closed."
+func Lost(messages string) string {
+	lines := strings.FieldsFunc(messages, func(r rune) bool { return r == '\r' || r == '\n' })
+	for _, line := range lines[max(0, len(lines)-4):] {
+		lower := strings.ToLower(line)
+		if !strings.HasPrefix(lower, "channel ") && // a port forward
+			slices.ContainsFunc(lostMessages, func(m string) bool { return strings.Contains(lower, m) }) {
+			return strings.TrimSpace(line)
+		}
+	}
+	return ""
+}
+
+// Unconnected reports a message of Lost about a login that has not even begun.
+func Unconnected(message string) bool {
+	message = strings.ToLower(message)
+	return slices.ContainsFunc([]string{"connect to host", "could not resolve hostname", "banner exchange", "kex_exchange_identification", "pty fallback:"},
+		func(m string) bool { return strings.Contains(message, m) })
+}
+
+var lostMessages = []string{"closed by remote host", "not responding", "timed out", "read from remote host", "send disconnect", "broken pipe",
+	"connection reset", "connection refused", "connection closed by", "connection abort", "no route to host", "network is unreachable", "network is down", "host is down",
+	"could not resolve hostname", "kex_exchange_identification", "banner exchange", "pty fallback:"}
+
 // silent reports an attempt that ended because no answer came: at connecting,
 // in the banner exchange, before readiness or to ServerAliveInterval.
 func silent(message string) bool {

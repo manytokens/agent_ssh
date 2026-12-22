@@ -111,22 +111,26 @@ test_fallback() { # KIND MESSAGE ARGS...
   stop "$name"
 }
 
+# As after a change of network, no packet of the present connections arrives any
+# more. The relay's sshd does not notice, and goes on holding the port for them.
+cut_connections() { # PORT
+  docker exec -i "$prefix-computer" sh -ec '
+    ports=$(netstat -tn | sed -n "s/.*:\([0-9]*\) .*:$1 .*ESTABLISHED.*/\1/p"); [ -n "$ports" ]
+    for p in $ports; do nft "add rule ip e2e in tcp dport $p drop; add rule ip e2e out tcp sport $p drop"; done' sh "$1"
+}
+
 online_again() { [ "$(field reconnect phase)" = online ] && [ "$(field reconnect attempt)" -gt "$1" ]; }
 test_reconnect() {
   local before port
   computer assh start --state-dir $fixtures/reconnect -p 2201 -o ServerAliveInterval=2 -o ServerAliveCountMax=2 dev@relay
   port=$(field reconnect remote_port) before=$(field reconnect attempt)
-  # As after a change of network, no packet of the present connection arrives
-  # any more, so the relay's sshd goes on holding the port for it.
-  docker exec -i "$prefix-computer" sh -ec '
-    ports=$(netstat -tn | sed -n "s/.*:\([0-9]*\) .*:2201 .*ESTABLISHED.*/\1/p"); [ -n "$ports" ]
-    for p in $ports; do nft "add rule ip e2e in tcp dport $p drop; add rule ip e2e out tcp sport $p drop"; done'
+  cut_connections 2201
   within 60 "the tunnel after the cut" online_again "$before"
   computer grep 'ended the lost connection that still held the relay port' reconnect/assh.log
   before=$(field reconnect attempt)
   docker exec "$prefix-relay" sh -ec 'p=$(cat /run/sshd-2201.pid); pkill -P $p; kill $p'
   within 10 "the end of sshd" docker exec "$prefix-relay" test ! -e /run/sshd-2201.pid
-  start_sshd_2201
+  start_sshd 2201
   within 60 "the tunnel after the restart of sshd" online_again "$before"
   [ "$(field reconnect remote_port)" = "$port" ]
   [ "$(relay sh -c "$(field reconnect relay_command) 'echo \$((6 * 7))'")" = 42 ]
@@ -134,9 +138,76 @@ test_reconnect() {
 }
 
 # An sshd of its own, whose restart does not disturb the other checks.
-start_sshd_2201() {
-  docker exec "$prefix-relay" /usr/sbin/sshd -p 2201 -o PidFile=/run/sshd-2201.pid -E /var/log/sshd-2201.log
-  within 10 "sshd on port 2201" computer nc -z relay 2201
+start_sshd() { # PORT
+  docker exec "$prefix-relay" /usr/sbin/sshd -p "$1" -o "PidFile=/run/sshd-$1.pid" -E "/var/log/sshd-$1.log"
+  within 10 "sshd on port $1" computer nc -z relay "$1"
+}
+
+# A login that loses its connection is repeated, in the same session of screen
+# or tmux, whether the relay's sshd has noticed the loss or not. If it has, assh
+# takes the session that was left last, so each check has an account of its own.
+test_login_again() { # PROGRAM PORT ACCOUNT COMMAND
+  local text=$out/again-$1.login keys=$out/again-$1.keys login lost=0
+  shows() { grep -qE -- "$1" "$text"; }
+  types() { printf '%s\r' "$1" >&3; }
+  losses() { [ "$(grep -c 'onnection lost; connecting and logging in again' "$text")" = "$1" ]; }
+  returns() { [ "$(grep -c "returning to your $1 session" "$text")" = "$2" ]; }
+  mkfifo "$keys"
+  # shellcheck disable=SC2064 # the present name
+  trap "cat '$text'" EXIT
+  login "again-$1" -p "$2" -o ServerAliveInterval=1 -o ServerAliveCountMax=2 "$3@relay" <"$keys" >"$text" 2>&1 &
+  login=$!
+  exec 3>"$keys"
+  within 30 "the login" shows 'ASSH_TEST_PROMPT> '
+  types "$4"
+  sleep 1
+  types 'kept=$((6 * 7)); echo "STARTED_$kept"'
+  within 10 "the session of $1" shows STARTED_42
+  for how in unnoticed noticed; do
+    if [ $how = unnoticed ]; then cut_connections "$2"; else docker exec "$prefix-relay" sh -ec 'pkill -P $(cat "/run/sshd-$1.pid")' sh "$2"; fi
+    lost=$((lost + 1))
+    within 20 "the end of the login" losses $lost
+    types 'echo "TYPED_$kept"' # in vain
+    within 30 "the return to the session of $1 ($how)" returns "$1" $lost
+    sleep 1
+    types "echo \"AGAIN_${how}_\$kept\""
+    within 10 "the session of $1 ($how)" shows "AGAIN_${how}_42"
+  done
+  ! shows TYPED_42
+  types exit # the session
+  sleep 1
+  types 'exit 255' # the login, which is not a loss either
+  exec 3>&-
+  local status=0
+  wait $login || status=$?
+  [ $status = 1 ]
+  trap - EXIT
+}
+
+# A program that is cut off leaves the terminal in order, here that of tmux.
+test_terminal() {
+  local before after
+  mux() { computer tmux -L terminal "$@"; }
+  modes() { mux display -p -t w '#{alternate_on} #{mouse_any_flag} #{mouse_sgr_flag} #{keypad_flag} #{keypad_cursor_flag} #{insert_flag} #{wrap_flag} #{origin_flag} #{scroll_region_upper}-#{scroll_region_lower}'; }
+  screen_shows() { [[ $(mux capture-pane -p -t w) =~ $1 ]]; }
+  in_program() { [ "$(mux display -p -t w '#{alternate_on}')" = 1 ]; }
+  mux new-session -d -s w -x 100 -y 30 "assh --state-dir $fixtures/terminal --workdir $fixtures -p 2204 -o ServerAliveInterval=1 -o ServerAliveCountMax=2 dev@relay"
+  within 30 "the login" screen_shows 'TEST_PROMPT>$'
+  before=$(modes)
+  # The last sequence is incomplete.
+  mux send-keys -t w "printf '\\033[?1049h\\033[?25l\\033[?1h\\033=\\033[?1003;1006;1004;2004h\\033[5;12r\\033[?6h\\033[?7l\\033[4h\\033(0\\033[1;31m\\033]0;title'; sleep 99" Enter
+  within 10 "the program" in_program
+  [ "$(modes)" != "$before" ]
+  cut_connections 2204
+  within 40 "the next login" screen_shows 'is ready again.*TEST_PROMPT>$'
+  after=$(modes)
+  echo "before $before, after $after"
+  [ "$after" = "$before" ]
+  mux send-keys -t w 'echo lqk_$((6 * 7))' Enter
+  within 10 "readable text" screen_shows 'lqk_42'
+  mux send-keys -t w exit Enter
+  # The relay has not noticed the loss, so the program would go on there.
+  docker exec "$prefix-relay" sh -c 'pkill -P $(cat /run/sshd-2204.pid)'
 }
 
 setup() { # [BINARY]
@@ -171,11 +242,15 @@ END
   docker run "${limits[@]}" --name "$prefix-relay" --hostname relay --network-alias relay --volumes-from "$prefix-computer" -e ASSH_TEST_USER=dev "$image" \
     sh $checks/relay-entrypoint.sh -p 22 -p 2200 -p 22222 -p 22223 -o 'IPQoS af21 cs1'
   within 30 "the relay's sshd" computer nc -z relay 2200
-  start_sshd_2201
+  start_sshd 2201
+  start_sshd 2202
+  start_sshd 2203
+  start_sshd 2204
+  docker exec "$prefix-relay" sh -ec 'adduser -D -s /bin/bash other; passwd -u other 2>/dev/null; cp -r ~dev/.ssh ~other/; chown -R other ~other/.ssh'
   computer sh -c 'cat >~/.ssh/known_hosts' <<<"* $(docker exec "$prefix-relay" cat /etc/ssh/ssh_host_ed25519_key.pub)"
 }
 
-leftovers() { for c in computer relay; do docker exec "$prefix-$c" ps -o user,pid,args | sed -n "s/^dev /$c: /p"; done; }
+leftovers() { for c in computer relay; do docker exec "$prefix-$c" ps -o user,pid,args | sed -n "s/^\(dev\|other\) /$c: /p"; done; }
 nothing_left() { [ -z "$(leftovers)" ]; }
 
 failed=() parts=() pids=()
@@ -194,8 +269,7 @@ finish() {
   {
     echo "== sshd"
     docker logs "$prefix-relay" 2>&1 | grep -vE 'Postponed|Accepted key|Transferred|rexec|User child|Closing' | tail -n 150
-    echo "== sshd on port 2201"
-    docker exec "$prefix-relay" tail -n 100 /var/log/sshd-2201.log
+    docker exec "$prefix-relay" sh -c 'tail -n 100 /var/log/sshd-*.log'
     computer sh -c 'tail -n 100 */assh.log'
     leftovers
   } 2>&1 || true
@@ -209,6 +283,9 @@ start tools test_tools
 start fallback-relay test_fallback relay "to the relay" -p 2200 dev@relay
 start fallback-jump test_fallback jump "through the jump host" -J dev@relay:2200 dev@127.0.0.1
 start reconnect test_reconnect
+start terminal test_terminal
+start again-screen test_login_again screen 2202 dev 'screen -S work'
+start again-tmux test_login_again tmux 2203 other 'tmux new -s work'
 finish
 start no-processes-left within 15 "the end of all processes" nothing_left
 finish

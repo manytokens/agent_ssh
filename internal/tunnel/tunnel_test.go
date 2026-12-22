@@ -237,6 +237,11 @@ func TestLoginCarriesCompressedRCFile(t *testing.T) {
 	if !strings.Contains(command, "__assh_decode() { printf %s ") || !strings.Contains(command, "--rcfile /dev/fd/9 -i") || len(command) > 17000 {
 		t.Fatalf("login command (%d bytes): %.200s", len(command), command)
 	}
+	again := c
+	again.LoginID, again.Return, again.Fallback, again.Proxy = NewID(), &Return{Lost: time.Hour, Began: time.Hour}, viaRelay, `C:\Program Files\assh.exe`
+	if args := again.LoginArgs(); len(strings.Join(args, " ")) > 20000 || !slices.Equal(args[len(args)-6:], []string{"-L", "8080:localhost:80", "-o", "ConnectTimeout=0", "-o", "ServerAliveInterval=15"}) {
+		t.Fatalf("repeated login (%d bytes): %q", len(strings.Join(args, " ")), args[len(args)-6:])
+	}
 	payload := command[strings.Index(command, "printf %s ")+len("printf %s "):]
 	payload = payload[:strings.Index(payload, " ")]
 	raw, err := base64.StdEncoding.DecodeString(payload)

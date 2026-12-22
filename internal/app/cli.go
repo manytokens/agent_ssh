@@ -410,20 +410,6 @@ func describeDestination(sshPath string, args []string) (c tunnel.Config, err er
 	return c, nil
 }
 
-// loginContext runs native ssh directly on this terminal, exactly as a plain
-// ssh login would: no pseudo console in between and no filtered output. The
-// assh environment arrives with the session command (see LoginArgs).
-func loginContext(ctx context.Context, c tunnel.Config) error {
-	cmd := exec.CommandContext(ctx, c.SSH, c.LoginArgs()...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	stop, err := platform.StartInteractive(cmd)
-	if err != nil {
-		return err
-	}
-	defer stop()
-	return cmd.Wait()
-}
-
 func start(opts Options) error {
 	if current, err := getStatus(opts.StateDir); err == nil {
 		if current.ConfigurationID != configurationID(opts) {

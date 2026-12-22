@@ -71,6 +71,14 @@ type Config struct {
 	Proxy string `json:"-"`
 	// RoundTrip receives the measured time of a message to the relay and back.
 	RoundTrip func(time.Duration) `json:"-"`
+	// Probe asks for such a message at once. Without an answer to it, the
+	// connection counts as lost.
+	Probe <-chan struct{} `json:"-"`
+	// LoginID names the logins of this process on the relay, if they are
+	// repeated after a lost connection.
+	LoginID string `json:"-"`
+	// Return makes a repeated login go back to the last one's screen or tmux session.
+	Return *Return `json:"-"`
 }
 
 // Session identifies a connection that may hold a port of the relay.
@@ -220,6 +228,10 @@ func (c Config) connectTimeout() int {
 	return c.ConnectTimeout
 }
 
+// ProbeTime limits the answer to a Probe. It also suits a slow network that
+// repeats lost packets.
+func (c Config) ProbeTime() time.Duration { return 3 * c.HeadStart() }
+
 // AttemptTime limits one attempt, from its start to readiness.
 func (c Config) AttemptTime() time.Duration {
 	return time.Duration(c.connectTimeout()+15) * time.Second
@@ -237,28 +249,29 @@ type Update struct {
 	Session     Session
 }
 
-type tail struct {
+// Tail passes messages on and keeps the last of them.
+type Tail struct {
+	Out  io.Writer
 	mu   sync.Mutex
 	data string
-	out  io.Writer
 }
 
-func (t *tail) Write(p []byte) (int, error) {
+func (t *Tail) Write(p []byte) (int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.data += string(p)
 	if len(t.data) > 4096 {
 		t.data = t.data[len(t.data)-4096:]
 	}
-	_, _ = t.out.Write(p)
+	_, _ = t.Out.Write(p)
 	return len(p), nil
 }
-func (t *tail) String() string { t.mu.Lock(); defer t.mu.Unlock(); return strings.TrimSpace(t.data) }
+func (t *Tail) String() string { t.mu.Lock(); defer t.mu.Unlock(); return strings.TrimSpace(t.data) }
 
 func Run(ctx context.Context, c Config, logger *slog.Logger, diagnostics io.Writer, update func(Update)) error {
 	attempt := 0
 	delay := time.Second
-	c.ID = randomID()
+	c.ID = NewID()
 	held := map[int]string{c.Previous.Port: c.Previous.ID}
 	worked := ""    // the fallback that has connected
 	normal := false // the normal connection has connected
@@ -380,7 +393,8 @@ func forwardingFailed(err error, port int) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), fmt.Sprintf("remote port forwarding failed for listen port %d", port))
 }
 
-func randomID() string {
+// NewID returns a random name for connections or logins.
+func NewID() string {
 	b := make([]byte, 12)
 	_, _ = cryptorand.Read(b)
 	return hex.EncodeToString(b)
@@ -429,7 +443,7 @@ func release(ctx context.Context, c Config, id string) (released, done bool) {
 func once(ctx context.Context, c Config, diagnostics io.Writer, ready func(string)) error {
 	cmd := exec.Command(c.SSH, c.Args()...)
 	cmd.Env = c.Env()
-	stderr := &tail{out: diagnostics}
+	stderr := &Tail{Out: diagnostics}
 	cmd.Stderr = stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -484,6 +498,11 @@ func once(ctx context.Context, c Config, diagnostics io.Writer, ready func(strin
 	echo.Stop()
 	defer echo.Stop()
 	var sent time.Time
+	waiting := false
+	var probe <-chan struct{}
+	unanswered := time.NewTimer(0)
+	unanswered.Stop()
+	defer unanswered.Stop()
 	var result error
 	active := true
 	for active {
@@ -492,10 +511,24 @@ func once(ctx context.Context, c Config, diagnostics io.Writer, ready func(strin
 			timer.Stop()
 			ready(socket)
 			echo.Reset(0)
+			probe = c.Probe
 		case <-echo.C:
-			sent = time.Now()
+			sent, waiting = time.Now(), true
 			fmt.Fprintln(stdin, echoMarker)
+		case <-probe:
+			if !waiting {
+				echo.Reset(0)
+			}
+			unanswered.Reset(c.ProbeTime())
+		case <-unanswered.C:
+			stop()
+			stop = func() {}
+			<-wait
+			result = errors.New("timed out waiting for an answer of the relay")
+			active = false
 		case <-echoCh:
+			waiting = false
+			unanswered.Stop()
 			if c.RoundTrip != nil {
 				c.RoundTrip(time.Since(sent))
 			}

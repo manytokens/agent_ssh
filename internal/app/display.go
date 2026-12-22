@@ -17,6 +17,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/briandowns/spinner"
 	"github.com/charmbracelet/colorprofile"
+	"github.com/charmbracelet/x/ansi"
 	"golang.org/x/term"
 )
 
@@ -54,6 +55,7 @@ type display struct {
 	spinner *spinner.Spinner
 	// The spinner's text before and after the time; its lock guards them.
 	waiting, trouble string
+	again            bool // after a lost connection
 }
 
 func newDisplay() *display {
@@ -104,6 +106,9 @@ func (d *display) wait(c tunnel.Config, s Status) {
 		return
 	}
 	text := "Connecting to " + c.Destination
+	if d.again {
+		text = "Reconnecting to " + c.Destination
+	}
 	if way := c.FallbackWay(); way != "" {
 		text += " with a PTY " + way
 	}
@@ -165,7 +170,7 @@ func (d *display) notice(style lipgloss.Style, message, reason string) {
 
 // shortReason is an attempt's error without the exit status of every failed ssh.
 func shortReason(message string) string {
-	message = strings.TrimPrefix(message, "exit status 255: ")
+	message = strings.TrimPrefix(strings.TrimPrefix(message, "exit status 255: "), "exit status 0xffffffff: ")
 	lines := strings.FieldsFunc(message, func(r rune) bool { return r == '\r' || r == '\n' })
 	return strings.TrimRight(strings.Join(lines, "; "), ":;. ")
 }
@@ -185,8 +190,60 @@ func (d *display) connected(s Status, c tunnel.Config, login bool) {
 	}
 	d.details(s, c.JumpHosts())
 	if login {
-		fmt.Fprintln(d.out, "\n"+faint.Render("Opening a shell on the relay"+d.glyphs.ellipsis)+"\n")
+		d.opening()
 	}
+}
+
+// opening is the last that is seen until the relay's shell is ready.
+func (d *display) opening() {
+	fmt.Fprintln(d.out, "\n"+faint.Render("Opening a shell on the relay"+d.glyphs.ellipsis)+"\n")
+}
+
+// lost reports that a login has lost its connection, or got none. The program
+// that ran in it could not leave the terminal in order, so that is done here.
+func (d *display) lost(reason string) {
+	d.stop()
+	d.again, d.began = true, time.Now()
+	if tunnel.Unconnected(reason) {
+		d.notice(warn, "the login got no connection; trying again (Ctrl+C to quit)", reason)
+		return
+	}
+	if d.rich {
+		_, height, err := term.GetSize(int(os.Stdout.Fd()))
+		if err != nil || height < 1 {
+			height = 50
+		}
+		platform.WithTerminalInput(func() { _, _ = io.WriteString(consoleOutput, resetTerminal(height)) })
+	}
+	d.notice(warn, "connection lost; connecting and logging in again (Ctrl+C to quit)", reason)
+}
+
+// resetTerminal ends whatever a full-screen program has turned on, starting
+// with a control sequence that may be incomplete, and clears the screen. The
+// text on the main screen moves to the scrollback.
+func resetTerminal(height int) string {
+	keyboard := ansi.KittyKeyboard(0, 1) // each of the two screens has its own state
+	return "\x18\x1b\\" +                // CAN and ST
+		ansi.ResetModeSynchronizedOutput + keyboard + ansi.ResetModeAltScreenSaveCursor + keyboard + ansi.ResetModifyOtherKeys +
+		"\x1b[!p\x1b[r\x1b[?6l\x1b[4l" + // DECSTR, which not all know; margins, origin and insert mode
+		ansi.ResetMode(ansi.ModeMouseNormal, ansi.ModeMouseHighlight, ansi.ModeMouseButtonEvent, ansi.ModeMouseAnyEvent,
+			ansi.DECMode(1005), ansi.ModeMouseExtSgr, ansi.ModeMouseExtUrxvt, ansi.ModeMouseExtSgrPixel) +
+		ansi.ResetModeFocusEvent + ansi.ResetModeBracketedPaste + ansi.ResetModeCursorKeys + ansi.KeypadNumericMode +
+		ansi.SetModeTextCursorEnable + ansi.SetModeAutoWrap + ansi.SetCursorStyle(0) + ansi.ResetStyle + "\x1b(B\x0f" + // ASCII
+		ansi.CursorPosition(1, height) + strings.Repeat("\n", height) + ansi.CursorHomePosition + ansi.EraseScreenBelow
+}
+
+// connectedAgain comes before the login that follows a lost one.
+func (d *display) connectedAgain(s Status) {
+	d.stop()
+	took := time.Since(d.began).Round(100 * time.Millisecond)
+	if !d.rich {
+		fmt.Fprintf(d.out, "assh: connected again after %s\n", took)
+		return
+	}
+	d.headline(good, fmt.Sprintf("Connected again after %s", took))
+	d.details(Status{Fallback: s.Fallback}, nil)
+	d.opening()
 }
 
 func (d *display) status(s Status) {
@@ -274,6 +331,10 @@ func (d *display) welcome(s Status) string {
 	}
 	if runtime.GOOS == "windows" {
 		example = "Get-Location"
+	}
+	if d.again {
+		w.headline(good, name+" is ready again")
+		return b.String()
 	}
 	fmt.Fprintln(w.out)
 	w.headline(good, name+" is ready")

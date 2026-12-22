@@ -87,8 +87,9 @@ func TestPlainExecStatusAndTerminal(t *testing.T) {
 	if out, code := run("cat", "through stdin", false); code != 0 || out != "through stdin" {
 		t.Fatalf("%q %d", out, code)
 	}
-	// "ssh -t host command" gives the command the terminal it asked for.
-	if out, code := run("stty size; echo $TERM; test -t 0 && exit 9", "", true); code != 9 || !strings.HasPrefix(out, "33 77\r\nvt100\r\n") {
+	// "ssh -t host command" gives the command the terminal it asked for. That of
+	// macOS shows the end of the input as ^D and moves back over it.
+	if out, code := run("stty size; echo $TERM; test -t 0 && exit 9", "", true); code != 9 || !strings.HasPrefix(strings.ReplaceAll(out, "^D\b\b", ""), "33 77\r\nvt100\r\n") {
 		t.Fatalf("%q %d", out, code)
 	}
 	if out, code := run("test -t 0 || echo none", "", false); code != 0 || out != "none\n" {

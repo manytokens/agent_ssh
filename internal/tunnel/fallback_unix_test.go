@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"os/exec"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -18,6 +19,9 @@ import (
 // The proxy sends nothing before the terminal is raw, passes every byte
 // unchanged and ends with its input. "sh -c" on a pty stands in for ssh.
 func TestProxyPassesBytesThroughTerminal(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the terminal is on the relay, which is Linux")
+	}
 	script, err := exec.LookPath("script")
 	if err != nil {
 		t.Skip("script(1) unavailable")

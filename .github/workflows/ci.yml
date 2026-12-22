@@ -2,6 +2,7 @@ name: CI
 on:
   push:
     branches: ['**']
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 permissions:
@@ -70,11 +71,11 @@ jobs:
             goos: windows
             goarch: arm64
             extension: .exe
-          - os: macos-latest
+          - os: ubuntu-latest
             goos: darwin
             goarch: amd64
             extension: ''
-          - os: macos-latest
+          - os: ubuntu-latest
             goos: darwin
             goarch: arm64
             extension: ''
@@ -120,7 +121,7 @@ jobs:
                   output.add('LICENSE', arcname='LICENSE')
                   output.add('README.md', arcname='README.md')
           digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-          pathlib.Path(str(archive) + '.sha256').write_text(digest + '  ' + archive.name + '\n', encoding='utf-8')
+          pathlib.Path(str(archive) + '.sha256').write_text(digest + '  ' + archive.name + '\n', encoding='utf-8', newline='\n')
       - uses: actions/upload-artifact@v4
         with:
           name: assh-${{ matrix.goos }}-${{ matrix.goarch }}
@@ -130,3 +131,43 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
           retention-days: 30
+  release:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [test, race, end-to-end, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: assh-*
+          merge-multiple: true
+          path: dist
+      - name: Check version and all six archives
+        working-directory: dist
+        run: |
+          version=$(sed -n 's/^const Version = "\([^"]*\)"$/\1/p' ../internal/version/version.go)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$GITHUB_REF_NAME" == "v$version" ]] || {
+            echo "::error::Tag $GITHUB_REF_NAME must match the stable version v$version"
+            exit 1
+          }
+          for os in linux darwin windows; do
+            ext=tar.gz
+            if [[ "$os" == windows ]]; then ext=zip; fi
+            for arch in amd64 arm64; do
+              file="assh-$version-$os-$arch.$ext"
+              test -s "$file"
+              sha256sum "$file" | diff - "$file.sha256"
+            done
+          done
+      - name: Publish release with checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            --generate-notes dist/*.tar.gz dist/*.zip dist/*.sha256

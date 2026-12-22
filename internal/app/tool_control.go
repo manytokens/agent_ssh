@@ -151,7 +151,12 @@ func toolMain(args []string) error {
 		store = filepath.Join(dir, "mcp", strconv.Itoa(os.Getpid()))
 	}
 	s := tools.New(tools.Config{Shell: shell, WorkDir: cwd, StateDir: store})
-	defer s.Close()
+	defer func() {
+		s.Close()
+		if store != "" {
+			os.RemoveAll(store) // its jobs have ended with this process
+		}
+	}()
 	return s.Handle(ctx, args, os.Stdin, os.Stdout, os.Stderr)
 }
 

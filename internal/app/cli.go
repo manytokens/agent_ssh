@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"agent_ssh/internal/localssh"
@@ -80,6 +82,11 @@ func Main(args []string) error {
 		return nil
 	}
 	verb := args[0]
+	if verb == tunnel.ProxyVerb {
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+		defer cancel()
+		return tunnel.RunProxy(ctx, args[1:], os.Stdin, os.Stdout, os.Stderr)
+	}
 	if isToolVerb(verb) {
 		return toolMain(args)
 	}
@@ -258,14 +265,18 @@ func Main(args []string) error {
 	if verb == "login" {
 		return plainLogin(*sshPath, positionals)
 	}
-	destination, effective, err := describeDestination(*sshPath, positionals)
+	destination, jump, effective, err := describeDestination(*sshPath, positionals)
 	if err != nil {
 		return err
 	}
 	// Without an interactive login, the tunnel is the only connection and
 	// carries the user's port forwards.
 	forwards := verb != "connect" || *noShell
-	tc := tunnel.Config{SSH: *sshPath, Destination: destination, SSHArgs: positionals, Effective: effective, RemotePort: *remotePort, ConnectTimeout: *timeout, Forwards: forwards}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	tc := tunnel.Config{Proxy: exe, SSH: *sshPath, Destination: destination, SSHArgs: positionals, Jump: jump, Effective: effective, RemotePort: *remotePort, ConnectTimeout: *timeout, Forwards: forwards}
 	*shell, err = localssh.ResolveShell(*shell)
 	if err != nil {
 		return err
@@ -359,10 +370,10 @@ func plainLogin(sshPath string, args []string) error {
 
 // describeDestination asks OpenSSH to evaluate the arguments (ssh -G), so
 // mistakes surface as OpenSSH's own error before any connection starts, and
-// returns user@host[:port] for status output with a digest of the effective
-// configuration. assh's sessions run their own RemoteCommand; a placeholder
+// returns user@host[:port] for status output, the jump hosts, and a digest of
+// the effective configuration. assh's sessions run their own RemoteCommand; a placeholder
 // lets OpenSSH reject a command-line command.
-func describeDestination(sshPath string, args []string) (string, string, error) {
+func describeDestination(sshPath string, args []string) (destination, jump, digest string, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, sshPath, append([]string{"-G", "-o", "RemoteCommand=:"}, args...)...)
@@ -370,11 +381,11 @@ func describeDestination(sshPath string, args []string) (string, string, error) 
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
 		if message := strings.TrimSpace(stderr.String()); message != "" {
-			return "", "", fmt.Errorf("ssh: %s", message)
+			return "", "", "", fmt.Errorf("ssh: %s", message)
 		}
-		return "", "", fmt.Errorf("ssh -G: %w", err)
+		return "", "", "", fmt.Errorf("ssh -G: %w", err)
 	}
-	digest := fmt.Sprintf("%x", sha256.Sum256(stdout.Bytes()))
+	digest = fmt.Sprintf("%x", sha256.Sum256(stdout.Bytes()))
 	values := map[string]string{}
 	for _, line := range strings.Split(stdout.String(), "\n") {
 		key, value, _ := strings.Cut(strings.TrimSpace(line), " ")
@@ -383,16 +394,16 @@ func describeDestination(sshPath string, args []string) (string, string, error) 
 		}
 	}
 	if values["hostname"] == "" {
-		return strings.Join(args, " "), digest, nil
+		return strings.Join(args, " "), "", digest, nil
 	}
-	destination := values["hostname"]
+	destination = values["hostname"]
 	if values["user"] != "" {
 		destination = values["user"] + "@" + destination
 	}
 	if port := values["port"]; port != "" && port != "22" {
 		destination += ":" + port
 	}
-	return destination, digest, nil
+	return destination, values["proxyjump"], digest, nil
 }
 
 // loginContext runs native ssh directly on this terminal, exactly as a plain
@@ -453,6 +464,7 @@ func start(opts Options) error {
 	// them back the same way.
 	args = append(args, opts.Tunnel.SSHArgs...)
 	logPath := filepath.Join(opts.StateDir, "assh.log")
+	rotate(logPath)
 	log, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
@@ -468,9 +480,13 @@ func start(opts Options) error {
 	// on Windows and after the parent exits (the OS adopts the background child).
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
-	deadline := time.Now().Add(time.Duration(opts.Tunnel.ConnectTimeout+15) * time.Second)
-	for time.Now().Before(deadline) {
-		if s, err := getStatus(opts.StateDir); err == nil && s.Phase == "online" {
+	patience := newPatience(opts.Tunnel)
+	for {
+		s, err := getStatus(opts.StateDir)
+		if patience.over(s) {
+			break
+		}
+		if err == nil && s.Phase == "online" {
 			if s.ConfigurationID != configurationID(opts) {
 				return errors.New("profile was concurrently started with different settings; stop it first or choose another --state-dir")
 			}

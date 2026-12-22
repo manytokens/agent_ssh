@@ -3,13 +3,17 @@ package tunnel
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	cryptorand "crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"math/rand/v2"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,7 +21,10 @@ import (
 	"agent_ssh/internal/platform"
 )
 
-const readyMarker = "ASSH_READY_V1"
+const (
+	readyMarker = "ASSH_READY_V1"
+	echoMarker  = "ASSH_ECHO"
+)
 
 type Config struct {
 	SSH string `json:"ssh"`
@@ -39,6 +46,25 @@ type Config struct {
 	// AgentSocket is the tunnel's forwarded agent on the relay when the login
 	// starts; relay helpers fall back to it when they cannot look it up.
 	AgentSocket string `json:"-"`
+	// Previous is the last connection of this profile, which the relay may
+	// still hold (see release).
+	Previous Session `json:"-"`
+	// ID names the connections of this process on the relay.
+	ID string `json:"-"`
+	// Jump is the ProxyJump that OpenSSH resolves from SSHArgs.
+	Jump string `json:"-"`
+	// Fallback is viaJump or viaRelay, or empty for a normal connection.
+	Fallback string `json:"-"`
+	// Proxy is the assh executable, which the fallback runs as ProxyCommand.
+	Proxy string `json:"-"`
+	// RoundTrip receives the measured time of a message to the relay and back.
+	RoundTrip func(time.Duration) `json:"-"`
+}
+
+// Session identifies a connection that may hold a port of the relay.
+type Session struct {
+	Port int    `json:"port"`
+	ID   string `json:"id"`
 }
 
 // OpenSSH's single-letter options (ssh.c getopt string) that take a value.
@@ -46,7 +72,7 @@ const sshValueFlags = "bceilmopBDEFIJLOPQRSwW"
 
 // Options that belong to an interactive session rather than to the
 // connection: forwarding, terminal, mode and logging destinations. The
-// tunnel and health probe leave them to the login, which receives them all.
+// tunnel leaves them to the login, which receives them all.
 const sshSessionFlags = "aADEefGLMnNOqQRsStTVwWxXyY"
 
 var sshSessionOptions = map[string]bool{
@@ -58,7 +84,7 @@ var sshSessionOptions = map[string]bool{
 }
 
 // ConnectionArgs is SSHArgs without session options, for the background
-// tunnel and health probe: separate connections which must not bind the
+// tunnel (and release): separate connections which must not bind the
 // login's forwards (unless Forwards is set), take a terminal or detach.
 // Everything else, including options this list does not know, reaches
 // OpenSSH unchanged. Like ssh, it reads options before and after the
@@ -72,6 +98,13 @@ func (c Config) ConnectionArgs() []string {
 // connectionArgs also reports whether options may still follow the result,
 // that is, whether it ends without "--" or a remote command.
 func (c Config) connectionArgs() ([]string, bool) {
+	return c.without(func(flag byte, value string) bool {
+		return c.session(flag, value) || c.Fallback != "" && isJump(flag, value)
+	})
+}
+
+// without is SSHArgs less the options that skip selects.
+func (c Config) without(skip func(flag byte, value string) bool) ([]string, bool) {
 	var args []string
 	positional := 0
 	for i := 0; i < len(c.SSHArgs); i++ {
@@ -87,7 +120,7 @@ func (c Config) connectionArgs() ([]string, bool) {
 		for j := 1; j < len(arg); j++ {
 			flag := arg[j]
 			if !strings.ContainsRune(sshValueFlags, rune(flag)) {
-				if !c.session(flag, "") {
+				if !skip(flag, "") {
 					args = append(args, "-"+string(flag))
 				}
 				continue
@@ -97,7 +130,7 @@ func (c Config) connectionArgs() ([]string, bool) {
 				i++
 				value = c.SSHArgs[i]
 			}
-			if !c.session(flag, value) {
+			if !skip(flag, value) {
 				args = append(args, "-"+string(flag), value)
 			}
 			break
@@ -139,15 +172,16 @@ func remoteCommand(command string) []string {
 func (c Config) Args() []string {
 	// OpenSSH takes the first value for each option. Connection-owned lifecycle
 	// settings precede user options; user options precede heartbeat defaults.
-	args := []string{"-T",
-		"-o", "ForwardAgent=" + c.ForwardAgent,
+	args := append([]string{"-T"}, c.proxyArgs()...)
+	args = append(args,
+		"-o", "ForwardAgent="+c.ForwardAgent,
 		"-o", "BatchMode=yes",
 		"-o", "ExitOnForwardFailure=yes",
 		"-o", "ControlMaster=no", "-o", "ControlPath=none",
 		"-o", "ForkAfterAuthentication=no", "-o", "StdinNull=no",
 		"-o", "SessionType=default",
 		"-o", "StrictHostKeyChecking=yes",
-		"-R", fmt.Sprintf("127.0.0.1:%d:%s", c.RemotePort, c.LocalAddress)}
+		"-R", fmt.Sprintf("127.0.0.1:%d:%s", c.RemotePort, c.LocalAddress))
 	// A POSIX relay account is required. OpenSSH waits for initial forwarding
 	// confirmations before requesting this session. cat keeps the session
 	// alive without polling or a custom relay service.
@@ -155,12 +189,25 @@ func (c Config) Args() []string {
 	defaults := []string{
 		"-o", "ServerAliveInterval=15",
 		"-o", "ServerAliveCountMax=3",
-		"-o", fmt.Sprintf("ConnectTimeout=%d", c.ConnectTimeout)}
+		"-o", fmt.Sprintf("ConnectTimeout=%d", c.connectTimeout())}
 	user, open := c.connectionArgs()
 	if !open {
 		return append(append(args, defaults...), user...)
 	}
 	return append(append(args, user...), defaults...)
+}
+
+// connectTimeout leaves time for the outer connection of a fallback.
+func (c Config) connectTimeout() int {
+	if c.Fallback != "" {
+		return 2 * c.ConnectTimeout
+	}
+	return c.ConnectTimeout
+}
+
+// AttemptTime limits one attempt, from its start to readiness.
+func (c Config) AttemptTime() time.Duration {
+	return time.Duration(c.connectTimeout()+15) * time.Second
 }
 
 type Update struct {
@@ -169,6 +216,8 @@ type Update struct {
 	Error       string
 	AgentSocket string
 	RemotePort  int
+	Fallback    string // of this connection or of the next attempt
+	Session     Session
 }
 
 type tail struct {
@@ -192,22 +241,41 @@ func (t *tail) String() string { t.mu.Lock(); defer t.mu.Unlock(); return string
 func Run(ctx context.Context, c Config, logger *slog.Logger, diagnostics io.Writer, update func(Update)) error {
 	attempt := 0
 	delay := time.Second
+	c.ID = randomID()
+	held := map[int]string{c.Previous.Port: c.Previous.ID}
+	worked := "" // the fallback that has connected
 	automatic := c.RemotePort == 0
 	if automatic {
 		c.RemotePort = 22222
 	}
 	for ctx.Err() == nil {
 		attempt++
-		update(Update{Phase: "connecting", Attempt: attempt, RemotePort: c.RemotePort})
-		started := time.Now()
+		update(Update{Phase: "connecting", Attempt: attempt, RemotePort: c.RemotePort, Fallback: c.Fallback})
+		var online time.Time
 		err := once(ctx, c, diagnostics, func(socket string) {
 			// Keep the chosen port across reconnects so exported shell env stays valid.
 			automatic = false
-			update(Update{Phase: "online", Attempt: attempt, AgentSocket: socket, RemotePort: c.RemotePort})
+			online = time.Now()
+			worked = c.Fallback
+			held[c.RemotePort] = c.ID
+			update(Update{Phase: "online", Attempt: attempt, AgentSocket: socket, RemotePort: c.RemotePort, Fallback: c.Fallback, Session: Session{c.RemotePort, c.ID}})
 			logger.Info("reverse tunnel online", "relay", c.Destination, "port", c.RemotePort)
 		})
 		if ctx.Err() != nil {
 			return nil
+		}
+		if !forwardingFailed(err, c.RemotePort) {
+			// It may have got the port even if no answer arrived.
+			held[c.RemotePort] = c.ID
+		} else if id := held[c.RemotePort]; id != "" {
+			released, done := release(ctx, c, id)
+			if done {
+				delete(held, c.RemotePort)
+			}
+			if released {
+				logger.Info("ended the lost connection that still held the relay port", "port", c.RemotePort)
+				continue
+			}
 		}
 		if automatic && forwardingFailed(err, c.RemotePort) {
 			if c.RemotePort >= 22285 {
@@ -221,11 +289,16 @@ func Run(ctx context.Context, c Config, logger *slog.Logger, diagnostics io.Writ
 		if err != nil {
 			msg = err.Error()
 		}
-		update(Update{Phase: "reconnecting", Attempt: attempt, Error: msg, RemotePort: c.RemotePort})
-		logger.Warn("tunnel disconnected; retrying", "error", msg, "delay", delay)
-		if time.Since(started) > time.Minute {
+		// A fallback that has connected is kept; the others take turns.
+		if c.Fallback == "" && silent(msg) || c.Fallback != "" && c.Fallback != worked && !forwardingFailed(err, c.RemotePort) {
+			c.Fallback = c.nextFallback()
+			logger.Warn(FallbackMessage(c.Fallback))
+		}
+		update(Update{Phase: "reconnecting", Attempt: attempt, Error: msg, RemotePort: c.RemotePort, Fallback: c.Fallback, Session: Session{c.RemotePort, held[c.RemotePort]}})
+		if !online.IsZero() && time.Since(online) > 10*time.Second {
 			delay = time.Second
 		}
+		logger.Warn("tunnel disconnected; retrying", "error", msg, "delay", delay)
 		timer := time.NewTimer(delay + time.Duration(rand.Int64N(int64(delay/4+1))))
 		select {
 		case <-ctx.Done():
@@ -245,6 +318,52 @@ func Run(ctx context.Context, c Config, logger *slog.Logger, diagnostics io.Writ
 
 func forwardingFailed(err error, port int) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), fmt.Sprintf("remote port forwarding failed for listen port %d", port))
+}
+
+func randomID() string {
+	b := make([]byte, 12)
+	_, _ = cryptorand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// A relay notices only after hours, if at all, that a computer has gone to
+// sleep or changed its network, and until then the dead connection holds the
+// port. This command ends that connection's sshd, the parent of the process
+// that carries the connection's ID (see ReadyCommand). BusyBox grep has no -z.
+func releaseCommand(id string) string {
+	return fmt.Sprintf(`for f in /proc/[0-9]*; do
+{ read -r a b c p d <"$f/stat" && read -r s <"/proc/$p/comm"; } 2>/dev/null || continue
+case $s in sshd*) ;; *) continue;; esac
+{ tr '\0' '\n' <"$f/environ"; } 2>/dev/null | grep -qxF ASSH_TUNNEL_ID=%s || continue
+kill "$p" || continue
+n=0; while [ -d "/proc/$p" ] && [ $n -lt 30 ]; do n=$((n+1)); sleep 0.1; done
+echo %s
+done; exit 0`, id, releasedMarker)
+}
+
+const releasedMarker = "ASSH_RELEASED"
+
+// release reports whether it ended a connection, and whether it could look.
+func release(ctx context.Context, c Config, id string) (released, done bool) {
+	ctx, cancel := context.WithTimeout(ctx, c.AttemptTime())
+	defer cancel()
+	args := append([]string{"-T"}, c.proxyArgs()...)
+	args = append(args, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ClearAllForwardings=yes",
+		"-o", "ForwardAgent=no", "-o", "SessionType=default", "-o", "ControlMaster=no", "-o", "ControlPath=none")
+	args = append(append(args, remoteCommand(releaseCommand(id+"."+strconv.Itoa(c.RemotePort)))...), c.ConnectionArgs()...)
+	cmd := exec.Command(c.SSH, args...)
+	cmd.Env = c.Env()
+	cmd.WaitDelay = time.Second
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	stop, err := platform.Start(cmd)
+	if err != nil {
+		return false, false
+	}
+	defer stop()
+	defer context.AfterFunc(ctx, stop)()
+	err = cmd.Wait()
+	return strings.Contains(out.String(), releasedMarker), err == nil
 }
 
 func once(ctx context.Context, c Config, diagnostics io.Writer, ready func(string)) error {
@@ -268,6 +387,7 @@ func once(ctx context.Context, c Config, diagnostics io.Writer, ready func(strin
 	defer func() { stop() }()
 	readDone := make(chan struct{})
 	readyCh := make(chan string, 1)
+	echoCh := make(chan string, 1)
 	go func() {
 		defer close(readDone)
 		scanner := bufio.NewScanner(stdout)
@@ -275,6 +395,13 @@ func once(ctx context.Context, c Config, diagnostics io.Writer, ready func(strin
 		for scanner.Scan() {
 			if value, ok := strings.CutPrefix(scanner.Text(), "ASSH_AGENT_SOCKET "); ok {
 				socket = value
+				continue
+			}
+			if strings.HasPrefix(scanner.Text(), echoMarker) {
+				select {
+				case echoCh <- scanner.Text():
+				default:
+				}
 				continue
 			}
 			if scanner.Text() == readyMarker {
@@ -289,8 +416,14 @@ func once(ctx context.Context, c Config, diagnostics io.Writer, ready func(strin
 	}()
 	wait := make(chan error, 1)
 	go func() { wait <- cmd.Wait() }()
-	timer := time.NewTimer(time.Duration(c.ConnectTimeout+15) * time.Second)
+	timer := time.NewTimer(c.AttemptTime())
 	defer timer.Stop()
+	// The session's cat returns each line, which measures the connection
+	// itself. The next one waits for the last, so a stalled pipe cannot block.
+	echo := time.NewTimer(0)
+	echo.Stop()
+	defer echo.Stop()
+	var sent time.Time
 	var result error
 	active := true
 	for active {
@@ -298,6 +431,15 @@ func once(ctx context.Context, c Config, diagnostics io.Writer, ready func(strin
 		case socket := <-readyCh:
 			timer.Stop()
 			ready(socket)
+			echo.Reset(0)
+		case <-echo.C:
+			sent = time.Now()
+			fmt.Fprintln(stdin, echoMarker)
+		case <-echoCh:
+			if c.RoundTrip != nil {
+				c.RoundTrip(time.Since(sent))
+			}
+			echo.Reset(30 * time.Second)
 		case result = <-wait:
 			active = false
 		case <-ctx.Done():

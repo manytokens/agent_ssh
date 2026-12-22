@@ -35,28 +35,30 @@ type runtimeFile struct {
 }
 
 type Status struct {
-	ConfigurationID string             `json:"configuration_id,omitempty"`
-	Phase           string             `json:"phase"`
-	PID             int                `json:"pid,omitempty"`
-	DeviceID        string             `json:"device_id,omitempty"`
-	Destination     string             `json:"destination,omitempty"`
-	RemoteAddress   string             `json:"remote_address,omitempty"`
-	RemotePort      int                `json:"remote_port,omitempty"`
-	LocalAddress    string             `json:"local_address,omitempty"`
-	HostKey         string             `json:"host_key,omitempty"`
-	AgentEndpoint   string             `json:"agent_endpoint,omitempty"`
-	AgentSocket     string             `json:"agent_socket,omitempty"`
-	RelayCommand    string             `json:"relay_command,omitempty"`
-	Shell           string             `json:"shell,omitempty"`
-	WorkDir         string             `json:"work_dir,omitempty"`
-	Attempt         int                `json:"attempt,omitempty"`
-	LastError       string             `json:"last_error,omitempty"`
-	ErrorCode       string             `json:"error_code,omitempty"`
-	Metrics         telemetry.Snapshot `json:"metrics"`
-	Identity        map[string]string  `json:"identity,omitempty"`
-	UpdatedAt       time.Time          `json:"updated_at,omitzero"`
-	StartedAt       time.Time          `json:"started_at,omitzero"`
-	OnlineSince     time.Time          `json:"online_since,omitzero"`
+	ConfigurationID string `json:"configuration_id,omitempty"`
+	Phase           string `json:"phase"`
+	PID             int    `json:"pid,omitempty"`
+	DeviceID        string `json:"device_id,omitempty"`
+	Destination     string `json:"destination,omitempty"`
+	RemoteAddress   string `json:"remote_address,omitempty"`
+	RemotePort      int    `json:"remote_port,omitempty"`
+	LocalAddress    string `json:"local_address,omitempty"`
+	HostKey         string `json:"host_key,omitempty"`
+	AgentEndpoint   string `json:"agent_endpoint,omitempty"`
+	AgentSocket     string `json:"agent_socket,omitempty"`
+	RelayCommand    string `json:"relay_command,omitempty"`
+	Shell           string `json:"shell,omitempty"`
+	WorkDir         string `json:"work_dir,omitempty"`
+	Attempt         int    `json:"attempt,omitempty"`
+	// Fallback names the server whose PTY carries the connection, if one does.
+	Fallback    string             `json:"pty_fallback,omitempty"`
+	LastError   string             `json:"last_error,omitempty"`
+	ErrorCode   string             `json:"error_code,omitempty"`
+	Metrics     telemetry.Snapshot `json:"metrics"`
+	Identity    map[string]string  `json:"identity,omitempty"`
+	UpdatedAt   time.Time          `json:"updated_at,omitzero"`
+	StartedAt   time.Time          `json:"started_at,omitzero"`
+	OnlineSince time.Time          `json:"online_since,omitzero"`
 	// Reconnects counts returns to online after the first connection.
 	Reconnects int `json:"reconnects"`
 }
@@ -126,6 +128,7 @@ func runContext(parent context.Context, opts Options, diagnostics io.Writer) err
 	eventPath := opts.EventsFile
 	if eventPath == "" {
 		eventPath = filepath.Join(opts.StateDir, "events.jsonl")
+		rotate(eventPath)
 	}
 	events, err := telemetry.NewEvents(ctx, eventPath, opts.EventWebhook, logger)
 	if err != nil {
@@ -198,14 +201,28 @@ func runContext(parent context.Context, opts Options, diagnostics io.Writer) err
 	defer os.Remove(runtimePath)
 	monitorCtx, stopMonitor := context.WithCancel(ctx)
 	monitorDone := make(chan struct{})
-	go func() { defer close(monitorDone); monitorHealth(monitorCtx, opts.Tunnel, metrics, &mu, &status) }()
+	go func() { defer close(monitorDone); monitorTraffic(monitorCtx, metrics, &mu, &status) }()
 	defer func() { stopMonitor(); <-monitorDone }()
+	opts.Tunnel.RoundTrip = func(d time.Duration) {
+		mu.Lock()
+		defer mu.Unlock()
+		status.Metrics.RoundTripMS = float64(d.Microseconds()) / 1000
+		status.Metrics.ProbeAt = time.Now().UTC()
+	}
+	sessionPath := filepath.Join(opts.StateDir, "relay_session.json")
+	_ = state.ReadJSON(sessionPath, &opts.Tunnel.Previous)
 	tunnelDone := make(chan error, 1)
 	wasOnline := false
 	go func() {
 		tunnelDone <- tunnel.Run(ctx, opts.Tunnel, logger, diagnostics, func(u tunnel.Update) {
 			mu.Lock()
 			defer mu.Unlock()
+			if u.Session.ID != "" && u.Session != opts.Tunnel.Previous {
+				opts.Tunnel.Previous = u.Session
+				if err := state.WriteJSON(sessionPath, u.Session); err != nil {
+					logger.Warn("relay session not recorded", "error", err)
+				}
+			}
 			if u.Phase == "online" && status.Phase != "online" {
 				if wasOnline {
 					status.Reconnects++
@@ -218,7 +235,7 @@ func runContext(parent context.Context, opts Options, diagnostics io.Writer) err
 			status.Phase, status.Attempt, status.LastError, status.UpdatedAt = u.Phase, u.Attempt, u.Error, time.Now().UTC()
 			status.ErrorCode = telemetry.Classify(u.Error)
 			events.Emit(telemetry.Event{Phase: u.Phase, Error: u.Error, ErrorCode: status.ErrorCode, Port: u.RemotePort})
-			status.AgentSocket = u.AgentSocket
+			status.AgentSocket, status.Fallback = u.AgentSocket, u.Fallback
 			status.RemotePort = u.RemotePort
 			if u.RemotePort > 0 {
 				status.RemoteAddress = fmt.Sprintf("127.0.0.1:%d", u.RemotePort)

@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -67,7 +68,7 @@ func TestRelayToolArgumentsSurviveBash(t *testing.T) {
 	}
 	args = strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00")
 	got, ok, err = toolrpc.Decode(args[len(args)-1])
-	if err != nil || !ok || strings.Join(got, "|") != "shell|--pty" || args[0] != "-tt" {
+	if err != nil || !ok || strings.Join(got, "|") != "shell" || args[0] != "-T" || args[1] == "-n" {
 		t.Fatalf("shell invocation: %#v %#v %v", args, got, err)
 	}
 	// asscp gives SFTP the /D:/ drive form; local and relative paths are kept.
@@ -150,7 +151,7 @@ func TestRelayToolArgumentsSurviveBash(t *testing.T) {
 			t.Fatal(err)
 		}
 		args := strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00")
-		if len(args) < 3 || args[0] != "-c" || strings.Join(args[2:], "|") != tc.want {
+		if len(args) < 4 || args[0] != "-I" || args[1] != "-c" || strings.Join(args[3:], "|") != tc.want {
 			t.Fatalf("file dispatch %s: %#v", tc.command, args)
 		}
 	}
@@ -332,6 +333,25 @@ func TestOpenSSHResolvesTunnelAndLoginArguments(t *testing.T) {
 	if strings.Contains(tunnel, "localforward") || !strings.Contains(tunnel, "forwardagent "+strings.ToLower(agent.Endpoint)) {
 		t.Fatalf("tunnel took the login's forwards or agent:\n%s", tunnel)
 	}
+	// A fallback replaces the user's ProxyJump by the PTY proxy.
+	jump := c
+	jump.SSH, jump.Proxy, jump.Jump = ssh, "assh", "a@one,b@two:2200"
+	jump.SSHArgs = append([]string{"-vJ", jump.Jump}, c.SSHArgs...)
+	for fallback, outer := range map[string]string{viaJump: "-J a@one ssh://b@two:2200", viaRelay: "-v -J a@one,b@two:2200 -F none -p 2022"} {
+		jump.Fallback = fallback
+		for name, args := range map[string][]string{"tunnel": jump.Args(), "login": jump.LoginArgs()} {
+			i := slices.IndexFunc(args, func(a string) bool { return strings.HasPrefix(a, "ProxyCommand=") })
+			words := strings.Fields(args[i])
+			data, _ := base64.RawURLEncoding.DecodeString(words[2])
+			var command []string
+			_ = json.Unmarshal(data, &command)
+			out := resolve(args)
+			if !strings.Contains(out, "port 2022\n") || !strings.Contains(out, "proxycommand ") || strings.Contains(out, "proxyjump") ||
+				(len(words) == 5) != (fallback == viaJump) || !strings.Contains(strings.Join(command, " "), outer) {
+				t.Fatalf("%s via %s: %q\n%s", name, fallback, command, out)
+			}
+		}
+	}
 	login := resolve(c.LoginArgs())
 	for _, expected := range []string{"localforward 8080 [localhost]:80", "localforward 8081 [localhost]:81", "forwardagent yes", "batchmode no", "sessiontype none"} {
 		if !strings.Contains(login, expected+"\n") {
@@ -403,9 +423,9 @@ func TestReadyCommandChecksHostKeyAndAgent(t *testing.T) {
 	}
 	key := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea"
 	c := Config{RemotePort: 22224, HostKey: key}
-	ready := strings.TrimSuffix(c.ReadyCommand(), "; exec cat")
-	if ready == c.ReadyCommand() {
-		t.Fatal("ReadyCommand no longer ends with exec cat")
+	ready := strings.TrimSuffix(c.readyScript(), "; exec cat")
+	if ready == c.readyScript() {
+		t.Fatal("readyScript no longer ends with exec cat")
 	}
 	socketDir, err := os.MkdirTemp("/tmp", "assh-ready-")
 	if err != nil {

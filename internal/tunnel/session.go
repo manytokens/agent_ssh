@@ -17,7 +17,7 @@ import (
 
 func shellQuote(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'" }
 
-// Env is the environment of the tunnel and probe processes. The login keeps
+// Env is the environment of the tunnel process. The login keeps
 // the caller's environment, since it does not forward assh's agent.
 func (c Config) Env() []string {
 	env := os.Environ()
@@ -47,6 +47,7 @@ func (c Config) Env() []string {
 // ReverseOptions verifies the local host from the key delivered through the
 // authenticated outer SSH connection. KnownHostsCommand emits it from memory;
 // neither known_hosts nor a temporary configuration file is written remotely.
+// Keepalives end a command whose tunnel is gone instead of leaving it to hang.
 func ReverseOptions(port int, hostKey string) []string {
 	fields := strings.Fields(hostKey)
 	if len(fields) < 2 {
@@ -55,7 +56,7 @@ func ReverseOptions(port int, hostKey string) []string {
 	known := fmt.Sprintf("/bin/echo [127.0.0.1]:%d %s %s", port, fields[0], fields[1])
 	return []string{"-F", "/dev/null", "-o", "IdentityFile=none", "-o", "BatchMode=yes", "-o", "UserKnownHostsFile=/dev/null",
 		"-o", "GlobalKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=yes",
-		"-o", "UpdateHostKeys=no", "-o", "KnownHostsCommand=" + known}
+		"-o", "UpdateHostKeys=no", "-o", "ServerAliveInterval=20", "-o", "KnownHostsCommand=" + known}
 }
 
 // ReadyCommand verifies the reverse path before the tunnel counts as online.
@@ -66,6 +67,12 @@ func ReverseOptions(port int, hostKey string) []string {
 // Without ssh-keyscan, a full login runs the in-process ping tool instead (a
 // shell command such as "exit 0" would start PowerShell, itself 1-3 seconds).
 func (c Config) ReadyCommand() string {
+	// The ID is in the environment of this session's processes from the start,
+	// so that release finds a connection whose answers never arrived.
+	return fmt.Sprintf("export ASSH_TUNNEL_ID=%s.%d; exec sh -c %s", c.ID, c.RemotePort, shellQuote(c.readyScript()))
+}
+
+func (c Config) readyScript() string {
 	login := "ssh -T " + quotedArgs(ReverseOptions(c.RemotePort, c.HostKey)) + fmt.Sprintf(" -p %d agent@127.0.0.1 '%s' >/dev/null", c.RemotePort, toolrpc.Encode([]string{"ping"}))
 	probe := login
 	if fields := strings.Fields(c.HostKey); len(fields) >= 2 && fields[0] == "ssh-ed25519" {
@@ -103,13 +110,14 @@ func (c Config) RelayShellScript() string {
 		HostKey  string `json:"host_key"`
 		TargetOS string `json:"target_os"`
 	}{"127.0.0.1", c.RemotePort, "agent", strings.TrimSpace(c.HostKey), runtime.GOOS})
-	return fmt.Sprintf(`assh() {
-  if [ "$#" -eq 0 ]; then set -- shell; fi
+	return withoutComments(fmt.Sprintf(`assh() {
+  local IFS=$' \t\n'
+  case "${1-}" in '') [ "$#" -gt 0 ] || set -- shell;; -h|--help) set -- help;; esac
   if [ "${1-}" = connection ] && [ "${2-}" = --write ]; then
     [ "$#" -eq 3 ] || { printf 'usage: assh connection --write PATH\n' >&2; return 2; }
     command -v python3 >/dev/null 2>&1 || { printf 'assh: python3 is required to write connection metadata\n' >&2; return 127; }
     __assh_agent
-    command python3 -c %s "$3"
+    command python3 -I -c %s "$3"
     return
   fi
   local -a __assh_original=("$@") __assh_file_flags=()
@@ -129,21 +137,35 @@ func (c Config) RelayShellScript() string {
       command -v python3 >/dev/null 2>&1 || { printf 'assh: python3 is required on the relay for file transfer\n' >&2; return 127; }
       [ -n "${ASSH_FILE_CLIENT-}" ] || { printf 'assh: file transfer helper is unavailable\n' >&2; return 1; }
       __assh_agent
-      command python3 -c "$ASSH_FILE_CLIENT" "$@" "${__assh_file_flags[@]}"
+      command python3 -I -c "$ASSH_FILE_CLIENT" "$@" ${__assh_file_flags[@]+"${__assh_file_flags[@]}"}
       return;;
+  esac
+  # Queries leave the caller's stdin alone, as in "while read f; do assh fs stat ...".
+  local -a __assh_tty=(-T)
+  case "${1-} ${2-}" in
+    info\ *|ps\ *|ports\ *|status\ *|help\ *|capabilities\ *|connection\ *|watch\ *|job\ *|session\ new|session\ list|session\ read|session\ close|clip\ get|fs\ ls|fs\ stat|fs\ hash|fs\ find|fs\ mkdir|fs\ abort) __assh_tty=(-T -n);;
   esac
   set -- "${__assh_original[@]}"
   __assh_agent
   case "${1-}" in
     shell|run|exec|bash|wsl|fs|info|ps|ports|clip|session|job|watch|help|capabilities|mcp|dry-run|connection|status|--timeout|--timeout=*|--json|--dry-run)
       local __assh_args
-      local __assh_tty=-T
-      if { [ "$1" = shell ] || [ "$1" = bash ] || [ "$1" = wsl ]; } && [ "$#" -eq 1 ]; then __assh_tty=-tt; set -- "$@" --pty; fi
-      if [ "$1" = session ] && [ "${2-}" = attach ] && [ -t 0 ]; then __assh_tty=-tt; fi
+      # Without a terminal on stdin, a shell runs the script it reads there.
+      if [ -t 0 ]; then
+        case "$#:$1" in 1:shell|1:bash|1:wsl) __assh_tty=(-tt); set -- "$@" --pty;; esac
+        # A session without a terminal of its own takes whole lines, and Ctrl+C or Ctrl+D detach.
+        if [ "$1 ${2-}" = "session attach" ] && [[ $(assh session read "${3-}" --offset 999999999999999 2>/dev/null) == *'"pty":true'* ]]; then __assh_tty=(-tt); fi
+      fi
       local __assh_arg
-      for __assh_arg in "$@"; do if [ "$__assh_arg" = --pty ]; then __assh_tty=-tt; fi; done
+      for __assh_arg in "$@"; do
+        case "$1:$__assh_arg" in *:--) break;; *:--dry-run) __assh_file_flags+=("$__assh_arg");; session:*|job:*) ;; *:--pty) __assh_tty=(-tt);; esac
+      done
+      # A preview runs nothing, so it needs neither input nor a terminal.
+      [ "${#__assh_file_flags[@]}" -eq 0 ] || __assh_tty=(-T -n)
       __assh_args=$(printf '%%s\0' "$@" | command base64 | command tr -d '\r\n') || return
-      command ssh "$__assh_tty" $(__assh_mux) %s -p %d agent@127.0.0.1 "__assh_rpc_v1 $__assh_args";;
+      # Linux passes at most 128 KiB in one argument.
+      if [ "${#__assh_args}" -gt 131000 ]; then printf 'assh: the command is too long for one argument; pipe a long script instead: assh < FILE\n' >&2; return 126; fi
+      command ssh "${__assh_tty[@]}" $(__assh_mux) %s -p %d agent@127.0.0.1 "__assh_rpc_v1 $__assh_args";;
     *) command ssh $(__assh_mux) %s -p %d agent@127.0.0.1 "$@";;
   esac
 }
@@ -160,6 +182,7 @@ __assh_drive() {
   printf '%%s' "$p"
 }
 asscp() {
+  local IFS=$' \t\n'
   local -a __assh_scp=()
   local __assh_a __assh_p
   for __assh_a in "$@"; do
@@ -188,11 +211,14 @@ __assh_mux() {
 # marks itself with ASSH_TUNNEL_PORT; only the user's own processes are
 # readable. Without /proc, keep the last known socket.
 __assh_agent() {
-  local f s
-  for f in $(command grep -lsxzF "ASSH_TUNNEL_PORT=$ASSH_PORT" /proc/[0-9]*/environ 2>/dev/null); do
-    s=$(command grep -sz '^SSH_AUTH_SOCK=' "$f" | command tr -d '\0')
-    s=${s#SSH_AUTH_SOCK=}
-    if [ -S "$s" ] && [ -O "$s" ]; then export ASSH_AGENT_SOCKET="$s"; return 0; fi
+  local f v s p
+  for f in /proc/[0-9]*/comm; do
+    { read -r v <"$f"; } 2>/dev/null && [ "$v" = cat ] || continue
+    s='' p=''
+    while IFS= read -r -d '' v; do
+      case "$v" in SSH_AUTH_SOCK=*) s=${v#*=};; "ASSH_TUNNEL_PORT=$ASSH_PORT") p=1;; esac
+    done 2>/dev/null <"${f%%comm}environ"
+    if [ -n "$p" ] && [ -S "$s" ] && [ -O "$s" ]; then export ASSH_AGENT_SOCKET="$s"; return 0; fi
   done
   return 0
 }
@@ -206,7 +232,19 @@ export ASSH_SCP_COMMAND=%s
 export ASSH_CONNECTION_JSON=%s
 export ASSH_AGENT_HELP=%s
 export ASSH_FILE_CLIENT=%s`, shellQuote(connectionWriter), opts, c.RemotePort, opts, c.RemotePort, opts, c.RemotePort, shellQuote(c.AgentSocket), c.RemotePort, shellQuote(runtime.GOOS),
-		shellQuote(strings.TrimSpace(c.HostKey)), shellQuote(sshCommand), shellQuote(scpCommand), shellQuote(string(connection)), shellQuote(c.AgentHint()), shellQuote(filesvc.ClientScript))
+		shellQuote(strings.TrimSpace(c.HostKey)), shellQuote(sshCommand), shellQuote(scpCommand), shellQuote(string(connection)), shellQuote(c.AgentHint()), shellQuote(filesvc.ClientScript)))
+}
+
+// withoutComments drops comment lines, which the relay does not need: the whole
+// script travels in one command line. No string in it has a line starting with #.
+func withoutComments(script string) string {
+	var b strings.Builder
+	for line := range strings.Lines(script) {
+		if !strings.HasPrefix(strings.TrimLeft(line, " \t"), "#") {
+			b.WriteString(line)
+		}
+	}
+	return b.String()
 }
 
 const connectionWriter = `import json,os,sys,tempfile
@@ -233,7 +271,11 @@ print('assh: saved connection snapshot; the forwarded agent socket expires when 
 // AgentHint is printed at the end of the interactive login. It remains
 // queryable in the environment for agents which did not observe the welcome.
 func (c Config) AgentHint() string {
-	return fmt.Sprintf("assh: connected to %s at agent@127.0.0.1:%d\nUse assh help or assh capabilities --json to discover enabled tools.\nassh info --json reports the actual local user and working directory.\nWindows commands use PowerShell. Files: assh put/get/sync; MCP: assh mcp.\nUse assh dry-run before an operation to preview its plan.\n", runtime.GOOS, c.RemotePort)
+	shell := "Commands run in Bash."
+	if runtime.GOOS == "windows" {
+		shell = "Commands run in PowerShell."
+	}
+	return fmt.Sprintf("assh: connected to %s at agent@127.0.0.1:%d\nUse assh help or assh capabilities --json to discover enabled tools.\nassh info --json reports the actual local user and working directory.\n%s Files: assh put/get/sync; MCP: assh mcp.\nUse assh dry-run before an operation to preview its plan.\n", runtime.GOOS, c.RemotePort, shell)
 }
 
 // LoginArgs runs native ssh on the caller's own terminal with the user's
@@ -244,7 +286,11 @@ func (c Config) AgentHint() string {
 // deletes itself before profiles or prompts run.
 func (c Config) LoginArgs() []string {
 	args := append([]string{"-tt"}, remoteCommand(c.LoginCommand())...)
-	return append(args, c.SSHArgs...)
+	if c.Fallback == "" {
+		return append(args, c.SSHArgs...)
+	}
+	user, _ := c.without(isJump)
+	return append(append(args, c.proxyArgs()...), user...)
 }
 
 // loginProfile makes the rcfile behave like a login: sshd shows no MOTD for a

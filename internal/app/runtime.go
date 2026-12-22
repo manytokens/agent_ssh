@@ -38,6 +38,7 @@ type Status struct {
 	ConfigurationID string `json:"configuration_id,omitempty"`
 	Phase           string `json:"phase"`
 	PID             int    `json:"pid,omitempty"`
+	Name            string `json:"name,omitempty"`
 	DeviceID        string `json:"device_id,omitempty"`
 	Destination     string `json:"destination,omitempty"`
 	RemoteAddress   string `json:"remote_address,omitempty"`
@@ -72,6 +73,8 @@ type Options struct {
 	NoAudit        bool
 	EventsFile     string
 	EventWebhook   string
+	// Name is that of --name. The default is not a setting: a host name can change.
+	Name string `json:",omitempty"`
 }
 
 // Only hashes public connection settings and paths, never private key bytes.
@@ -157,7 +160,7 @@ func runContext(parent context.Context, opts Options, diagnostics io.Writer) err
 	mu.Lock()
 	status = Status{
 		ConfigurationID: configurationID(opts),
-		Phase:           "starting", PID: os.Getpid(), DeviceID: ssh.FingerprintSHA256(signer.PublicKey()),
+		Phase:           "starting", PID: os.Getpid(), Name: opts.Tunnel.Name, DeviceID: ssh.FingerprintSHA256(signer.PublicKey()),
 		Destination: opts.Tunnel.Destination, RemoteAddress: fmt.Sprintf("127.0.0.1:%d", opts.Tunnel.RemotePort),
 		LocalAddress: listener.Addr().String(), HostKey: pub, Shell: opts.Shell, WorkDir: opts.WorkDir,
 		AgentEndpoint: agentServer.Endpoint,

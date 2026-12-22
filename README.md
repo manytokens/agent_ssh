@@ -83,7 +83,7 @@ Exiting the relay shell stops everything: the tunnel, the embedded server and ev
 - **In-memory authorization.** Each start creates an Ed25519 key that exists only in assh's memory. It is offered to the relay through a dedicated forwarded agent, and the embedded server trusts it. The relay never sees a private key, and authorization ends with the process. `authorize FILE` adds further keys for agents elsewhere.
 - **Strict in both directions.** The relay side verifies your computer's persistent host key, which is passed on the command line (`KnownHostsCommand`), so no known_hosts file is involved.
 - **Readiness.** Before the tunnel counts as online, the relay checks two things in parallel. `ssh-keyscan` must find your computer's host key behind the forwarded port, and the forwarded agent must answer `ssh-add -l`. Without `ssh-keyscan`, a full login to the in-process `ping` tool is used.
-- **Native login.** `ssh` runs directly on your terminal, so resizing, wrapping, full-screen programs and Ctrl+C behave exactly as with plain `ssh`. The relay environment arrives as a compressed rcfile inside the session command (about 10 KB). Nothing is typed into the shell. Bash 4+ reads the rcfile from a pipe. Bash 3 (as on macOS) cannot, so it gets a private temporary file that deletes itself before any profile runs. The rcfile:
+- **Native login.** `ssh` runs directly on your terminal, so resizing, wrapping, full-screen programs and Ctrl+C behave exactly as with plain `ssh`. The relay environment arrives as a compressed rcfile inside the session command (about 12 KB). Nothing is typed into the shell. Bash 4+ reads the rcfile from a pipe. Bash 3 (as on macOS) cannot, so it gets a private temporary file that deletes itself before any profile runs. The rcfile:
   1. prints `/run/motd.dynamic` and `/etc/motd`;
   2. loads `/etc/profile` and the first of `~/.bash_profile`, `~/.bash_login` and `~/.profile`, once;
   3. defines the helpers.
@@ -111,7 +111,29 @@ The tunnel's agent socket changes when the tunnel reconnects. Before each call, 
 
 `assh fs`, `info`, `status`, `job` and the other queries do not read stdin, so they are safe inside `while read` loops. `run` and `bash` pass stdin on to the script. Without a terminal, a bare `assh` or `assh bash` runs the script it gets on stdin.
 
-Calls from one shell share a single SSH connection through OpenSSH ControlMaster. The control socket goes in `$XDG_RUNTIME_DIR` when that directory is yours and short enough for a socket path; `ASSH_NO_MUX=1` disables sharing. Processes outside this shell can use the `relay_command` printed by `status`. Re-read it after a reconnect, because the agent socket changes.
+Calls from one shell share a single SSH connection through OpenSSH ControlMaster. The control socket goes in `$XDG_RUNTIME_DIR` when that directory is yours and short enough for a socket path, one for each port and host key; `ASSH_NO_MUX=1` disables sharing. Processes outside this shell can use the `relay_command` printed by `status`. Re-read it after a reconnect, because the agent socket changes.
+
+### Several computers
+
+Several computers can be connected to one relay account, each with its own port and login shell. `assh list` shows them, and `@NAME` or `@PORT` as the first argument of `assh` or `asscp` addresses one of them for that call:
+
+```console
+$ assh list
+  PORT   NAME                  HOST KEY
+* 22222  DESKTOP-1             SHA256:cB8WKYzHO9Zo7Fw6md9Og0ZIsEMmPjrWpyIrTkg/Tto
+  22223  laptop                SHA256:xiDokyE9+DsS3Ieg2Z6OkmCvqdtN9dh6JHGsxCwCDls
+$ assh @laptop run 'Get-Date'
+$ assh @laptop put ./build.zip 'D:/drop/build.zip'
+$ asscp @22223 ./notes.txt 'agent@127.0.0.1:D:/notes.txt'
+$ assh @laptop                       # a shell there
+```
+
+- `*` marks the computer of this shell, which `assh` without `@` uses. `assh list --json` prints `port`, `name`, `fingerprint`, `host_key` and `current`.
+- The name is the computer's host name, or that of `--name`. It is only a label and proves nothing: two computers can have the same one. The host key identifies a computer, and each call verifies the one that its tunnel published.
+- An unknown name, or one that several computers have, is an error (exit code 255) that lists the candidates. No call goes to another computer instead.
+- Nothing is stored for this on the relay. The helpers read name, port and host key from the environment of your tunnels' session processes, so it needs `/proc`. A computer with an older assh appears as `?` and cannot be addressed from elsewhere.
+- A computer that went to sleep stays in the list until the relay's sshd gives its connection up. Calls to it give up after 20 seconds, a transfer after 40.
+- `asscp` takes a local path that starts with `@` as `./@path`. PowerShell source such as `assh '@(1,2)'` is still source.
 
 ### Tools
 
@@ -128,7 +150,8 @@ Calls from one shell share a single SSH connection through OpenSSH ControlMaster
 | `assh session new\|send\|read\|attach\|close` | A long-lived shell that keeps cwd, variables and modules |
 | `assh job start\|log\|wait\|kill\|list` | Background jobs that survive the calling SSH connection |
 | `assh info`, `assh ps`, `assh ports` | Environment, processes and listening ports as JSON |
-| `assh status` | Tunnel phase, reconnects, uptime, last error, metrics, live sessions and jobs |
+| `assh status` | Name, tunnel phase, reconnects, uptime, last error, metrics, live sessions and jobs |
+| `assh list [--json]` | The computers connected to this relay account; `assh @NAME ...` addresses [another one](#several-computers) |
 | `assh clip get\|set` | Plain-text clipboard (Windows only; needs `--allow-clipboard`) |
 | `assh mcp` | MCP server over SSH stdio |
 | `assh dry-run OP ...` / `--dry-run` | Show what an operation would do without doing it |
@@ -203,6 +226,7 @@ assh --version
 | `--workdir DIR` | Initial directory for commands and relative paths |
 | `--shell PATH` | Default shell (pwsh/powershell on Windows, bash on Linux and macOS) |
 | `--ssh PATH` | OpenSSH client to use (default `ssh` from PATH) |
+| `--name NAME` | Label of this computer on the relay (default its host name): up to 63 letters, digits, `.`, `_` and `-`, with at least one letter |
 | `--no-shell` | With `assh user@relay`: start the tunnel detached, like `start` |
 | `--pty` | Begin with the [PTY fallback](#how-it-works) instead of the normal connection |
 | `--state-dir DIR` | Profile directory; one connection per profile |
@@ -213,7 +237,7 @@ assh --version
 
 ### OpenSSH arguments
 
-assh takes only its own long options (above; `--name` or `-name`). Every other argument goes to `ssh` unchanged and in its original order: `-J`, `-L`, `-R`, `-D`, `-A`, `-v`, `-p`, `-i`, `-F`, `-o` and any option a future OpenSSH adds. assh does not check them. Before connecting, it lets `ssh -G` evaluate them, so a mistake stops assh at once with OpenSSH's own message. Everything after `--` also goes to OpenSSH.
+assh takes only its own long options (above; `--workdir` or `-workdir`). Every other argument goes to `ssh` unchanged and in its original order: `-J`, `-L`, `-R`, `-D`, `-A`, `-v`, `-p`, `-i`, `-F`, `-o` and any option a future OpenSSH adds. assh does not check them. Before connecting, it lets `ssh -G` evaluate them, so a mistake stops assh at once with OpenSSH's own message. Everything after `--` also goes to OpenSSH.
 
 assh runs two `ssh` processes, and they receive these arguments differently:
 

@@ -63,6 +63,9 @@ Use assh info --json for the real OS user, shell and working directory.
   assh connection                 connection metadata; relay --write FILE is opt-in
   assh status                     tunnel phase, reconnects, uptime, errors, live sessions/jobs
   assh mcp                        MCP over SSH stdio (no banner on this stream)
+  assh list [--json]              the computers connected to this relay account
+  assh @NAME COMMAND ...          the same on another one of them; also @PORT,
+                                  asscp @NAME ..., and assh @NAME for a shell
   assh dry-run OPERATION ...       preview, without executing the operation
 
 Quote a script as one argument; separate ones are joined only if all are plain

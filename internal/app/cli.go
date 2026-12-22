@@ -51,6 +51,7 @@ assh options (long names; everything else is for OpenSSH):
   --workdir DIR       Local shell/SFTP starting directory (default current directory)
   --shell PATH        Default: pwsh/powershell on Windows, bash on Linux and macOS
   --ssh PATH          Native OpenSSH executable (default ssh)
+  --name NAME         Label of this computer on the relay (default its host name)
   --no-shell          With connect: detach a persistent tunnel, like start
   --pty               Start with the PTY fallback, not with the normal connection
   --connect-timeout N SSH connect timeout in seconds (default 10)
@@ -117,6 +118,7 @@ func Main(args []string) error {
 	remotePort := fs.Int("remote-port", 0, "relay loopback port (0: automatic)")
 	timeout := fs.Int("connect-timeout", 10, "connect timeout in seconds")
 	noShell := fs.Bool("no-shell", false, "do not open an interactive shell")
+	name := fs.String("name", "", "label of this computer on the relay (default its host name)")
 	pty := fs.Bool("pty", false, "start with a PTY connection, for a network that drops the normal one")
 	allowClipboard := fs.Bool("allow-clipboard", false, "allow text clipboard tools")
 	noAudit := fs.Bool("no-audit", false, "do not write state-dir/audit.jsonl")
@@ -267,6 +269,15 @@ func Main(args []string) error {
 	if verb == "login" {
 		return plainLogin(*sshPath, positionals)
 	}
+	label := defaultName()
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "name" {
+			label = *name
+		}
+	})
+	if !validName(label) {
+		return fmt.Errorf("invalid --name %q: use up to %d letters, digits, '.', '_' and '-', with at least one letter", label, maxName)
+	}
 	tc, err := describeDestination(*sshPath, positionals)
 	if err != nil {
 		return err
@@ -279,7 +290,7 @@ func Main(args []string) error {
 		return err
 	}
 	tc.Proxy, tc.SSH, tc.SSHArgs, tc.RemotePort, tc.ConnectTimeout = exe, *sshPath, positionals, *remotePort, *timeout
-	tc.Forwards, tc.PTY = forwards, *pty
+	tc.Forwards, tc.PTY, tc.Name = forwards, *pty, label
 	if last := readFallbacks(*dir)[tc.Effective]; last.current() {
 		tc.Fallback, tc.Failed = tc.FirstFallback(last.Fallback), last.Failed
 	} else if *pty {
@@ -313,7 +324,7 @@ func Main(args []string) error {
 	if err := validateWebhook(*eventWebhook); err != nil {
 		return err
 	}
-	opts := Options{StateDir: *dir, Shell: *shell, WorkDir: *workdir, Tunnel: tc, AllowClipboard: *allowClipboard, NoAudit: *noAudit, EventsFile: *eventsFile, EventWebhook: *eventWebhook}
+	opts := Options{StateDir: *dir, Shell: *shell, WorkDir: *workdir, Tunnel: tc, AllowClipboard: *allowClipboard, NoAudit: *noAudit, EventsFile: *eventsFile, EventWebhook: *eventWebhook, Name: *name}
 	if verb == "run" {
 		return run(opts)
 	}
@@ -351,6 +362,9 @@ func showStatus(s Status) {
 		fmt.Fprintf(consoleOutput, " - %s -> %s", s.Destination, s.RemoteAddress)
 	}
 	fmt.Fprintln(consoleOutput)
+	if s.Name != "" {
+		fmt.Fprintln(consoleOutput, "Name:", s.Name)
+	}
 	if s.DeviceID != "" {
 		fmt.Fprintln(consoleOutput, "Device:", s.DeviceID)
 	}
@@ -460,6 +474,9 @@ func start(opts Options) error {
 	}
 	args := []string{"run", "--state-dir", opts.StateDir, "--workdir", opts.WorkDir, "--shell", opts.Shell, "--ssh", opts.Tunnel.SSH,
 		"--remote-port", fmt.Sprint(opts.Tunnel.RemotePort), "--connect-timeout", fmt.Sprint(opts.Tunnel.ConnectTimeout)}
+	if opts.Name != "" {
+		args = append(args, "--name", opts.Name)
+	}
 	if opts.Tunnel.PTY {
 		args = append(args, "--pty")
 	}

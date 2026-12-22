@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"agent_ssh/internal/filesvc"
@@ -47,16 +47,22 @@ func (c Config) Env() []string {
 // ReverseOptions verifies the local host from the key delivered through the
 // authenticated outer SSH connection. KnownHostsCommand emits it from memory;
 // neither known_hosts nor a temporary configuration file is written remotely.
-// Keepalives end a command whose tunnel is gone instead of leaving it to hang.
+// Keepalives end a command whose tunnel is gone instead of leaving it to hang;
+// ConnectTimeout ends one for a computer that sleeps while the relay still
+// holds its connection.
 func ReverseOptions(port int, hostKey string) []string {
 	fields := strings.Fields(hostKey)
 	if len(fields) < 2 {
 		return nil
 	}
-	known := fmt.Sprintf("/bin/echo [127.0.0.1]:%d %s %s", port, fields[0], fields[1])
+	return reverseOptions(strconv.Itoa(port), fields[0]+" "+fields[1])
+}
+
+func reverseOptions(port, hostKey string) []string {
+	known := "/bin/echo [127.0.0.1]:" + port + " " + hostKey
 	return []string{"-F", "/dev/null", "-o", "IdentityFile=none", "-o", "BatchMode=yes", "-o", "UserKnownHostsFile=/dev/null",
 		"-o", "GlobalKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=yes",
-		"-o", "UpdateHostKeys=no", "-o", "ServerAliveInterval=20", "-o", "KnownHostsCommand=" + known}
+		"-o", "UpdateHostKeys=no", "-o", "ServerAliveInterval=20", "-o", "ConnectTimeout=20", "-o", "KnownHostsCommand=" + known}
 }
 
 // ReadyCommand verifies the reverse path before the tunnel counts as online.
@@ -83,8 +89,9 @@ func (c Config) readyScript() string {
 		"ok=0; n=0; while [ $n -lt 20 ]; do " + probe + " </dev/null && { ok=1; break; }; n=$((n+1)); sleep 0.1; done; " +
 		"[ $ok -eq 1 ] || { echo 'assh: reverse SSH verification failed' >&2; exit 1; }; " +
 		"printf 'ASSH_AGENT_SOCKET %s\\n' \"$SSH_AUTH_SOCK\"; printf '" + readyMarker + "\\n'; " +
-		// The relay helpers find this session, and so its agent, by this variable.
-		fmt.Sprintf("export ASSH_TUNNEL_PORT=%d; exec cat", c.RemotePort)
+		// The relay helpers find this session, and so its agent, by these variables.
+		fmt.Sprintf("export ASSH_TUNNEL_PORT=%d ASSH_TUNNEL_NAME=%s ASSH_TUNNEL_OS=%s ASSH_TUNNEL_HOST_KEY=%s; exec cat",
+			c.RemotePort, shellQuote(c.Name), runtime.GOOS, shellQuote(strings.TrimSpace(c.HostKey)))
 }
 
 func quotedArgs(args []string) string {
@@ -100,18 +107,16 @@ func quotedArgs(args []string) string {
 func (c Config) RelayShellScript() string {
 	// The login may forward the user's own agent (-A), so the helpers name
 	// the tunnel's agent explicitly; OpenSSH reads it from this variable.
-	opts := quotedArgs(append(ReverseOptions(c.RemotePort, c.HostKey), "-o", "IdentityAgent=$ASSH_AGENT_SOCKET"))
-	sshCommand := "ssh " + opts + fmt.Sprintf(" -p %d agent@127.0.0.1", c.RemotePort)
-	scpCommand := "scp " + opts + fmt.Sprintf(" -P %d", c.RemotePort)
-	connection, _ := json.Marshal(struct {
-		Host     string `json:"host"`
-		Port     int    `json:"port"`
-		User     string `json:"user"`
-		HostKey  string `json:"host_key"`
-		TargetOS string `json:"target_os"`
-	}{"127.0.0.1", c.RemotePort, "agent", strings.TrimSpace(c.HostKey), runtime.GOOS})
+	// __assh_use fills in the port and the host key.
+	opts := quotedArgs(append(reverseOptions("$1", "$2"), "-o", `IdentityAgent=\$ASSH_AGENT_SOCKET`))
 	return withoutComments(fmt.Sprintf(`assh() {
   local IFS=$' \t\n'
+  case "${1-}" in
+    list) shift; __assh_list "$@"; return;;
+    # PowerShell source, not a name.
+    @[\(\{\"\']*) ;;
+    @*) %s;;
+  esac
   case "${1-}" in '') [ "$#" -gt 0 ] || set -- shell;; -h|--help) set -- help;; esac
   if [ "${1-}" = connection ] && [ "${2-}" = --write ]; then
     [ "$#" -eq 3 ] || { printf 'usage: assh connection --write PATH\n' >&2; return 2; }
@@ -132,6 +137,8 @@ func (c Config) RelayShellScript() string {
     esac
   done
   case "${1-}" in
+    @[\(\{\"\']*) ;;
+    @*) printf 'assh: give %%s first, before any option\n' "$1" >&2; return 2;;
     put|get|sync)
       [ "$__assh_file_timeout" -eq 0 ] || { printf 'assh: --timeout applies to command execution; relay file transfers do not support it\n' >&2; return 2; }
       command -v python3 >/dev/null 2>&1 || { printf 'assh: python3 is required on the relay for file transfer\n' >&2; return 127; }
@@ -147,6 +154,8 @@ func (c Config) RelayShellScript() string {
   esac
   set -- "${__assh_original[@]}"
   __assh_agent
+  local -a __assh_ssh
+  eval "__assh_ssh=($ASSH_SSH_COMMAND)"
   case "${1-}" in
     shell|run|exec|bash|wsl|fs|info|ps|ports|clip|session|job|watch|help|capabilities|mcp|dry-run|connection|status|--timeout|--timeout=*|--json|--dry-run)
       local __assh_args
@@ -165,8 +174,8 @@ func (c Config) RelayShellScript() string {
       __assh_args=$(printf '%%s\0' "$@" | command base64 | command tr -d '\r\n') || return
       # Linux passes at most 128 KiB in one argument.
       if [ "${#__assh_args}" -gt 131000 ]; then printf 'assh: the command is too long for one argument; pipe a long script instead: assh < FILE\n' >&2; return 126; fi
-      command ssh "${__assh_tty[@]}" $(__assh_mux) %s -p %d agent@127.0.0.1 "__assh_rpc_v1 $__assh_args";;
-    *) command ssh $(__assh_mux) %s -p %d agent@127.0.0.1 "$@";;
+      command ssh "${__assh_tty[@]}" $(__assh_mux) "${__assh_ssh[@]:1}" "__assh_rpc_v1 $__assh_args";;
+    *) command ssh $(__assh_mux) "${__assh_ssh[@]:1}" "$@";;
   esac
 }
 # SFTP takes Windows drives only as /D:/path. Remote arguments written as
@@ -183,18 +192,22 @@ __assh_drive() {
 }
 asscp() {
   local IFS=$' \t\n'
-  local -a __assh_scp=()
+  case "${1-}" in @*/*) ;; @*) %s;; esac
+  local -a __assh_scp
   local __assh_a __assh_p
+  eval "__assh_scp=($ASSH_SCP_COMMAND)"
   for __assh_a in "$@"; do
     case "$__assh_a" in
       *@127.0.0.1:*|127.0.0.1:*)
         __assh_p=${__assh_a#*:}
         __assh_a="${__assh_a:0:${#__assh_a}-${#__assh_p}}$(__assh_drive "$__assh_p")";;
+      @*/*) ;;
+      @*) printf 'asscp: give @NAME first; a local path is ./%%s\n' "$__assh_a" >&2; return 2;;
     esac
     __assh_scp+=("$__assh_a")
   done
   __assh_agent
-  command scp $(__assh_mux) %s -P %d "${__assh_scp[@]}"
+  command scp $(__assh_mux) "${__assh_scp[@]:1}"
 }
 # Calls share one SSH connection (OpenSSH ControlMaster) instead of a full
 # handshake each. The control socket needs a private directory, so this only
@@ -202,38 +215,93 @@ asscp() {
 # last call and removes its socket. ASSH_NO_MUX=1 disables it. Unix socket
 # paths are limited to 107 bytes and ssh adds a 17-byte suffix while binding,
 # so a runtime directory longer than 40 bytes is not used (ssh would fail).
+# A shared connection checks no host key again, so its name contains the key:
+# another device may have taken over the port.
 __assh_mux() {
   [ -z "${ASSH_NO_MUX-}" ] && [ -d "${XDG_RUNTIME_DIR-}" ] && [ -O "$XDG_RUNTIME_DIR" ] && [ "${#XDG_RUNTIME_DIR}" -le 40 ] || return 0
-  printf '%%s\n' -o ControlMaster=auto -o "ControlPath=$XDG_RUNTIME_DIR/assh-%%C" -o ControlPersist=60
+  local k=${ASSH_HOST_KEY//\//_}
+  printf '%%s\n' -o ControlMaster=auto -o "ControlPath=$XDG_RUNTIME_DIR/assh-$ASSH_PORT-${k: -20}" -o ControlPersist=60
 }
-# The tunnel's forwarded agent socket changes when it reconnects. Look it up
-# before each call in the environment of the tunnel's session process, which
-# marks itself with ASSH_TUNNEL_PORT; only the user's own processes are
-# readable. Without /proc, keep the last known socket.
-__assh_agent() {
-  local f v s p
+# Runs "$@" for each tunnel of this user until it succeeds, with these set:
+# p (port), n (name), k (host key), o (system) and s (agent socket). They are in
+# the environment of the tunnel's session process, a cat; only the user's own
+# processes count, for root as well. An older assh gives no name and no key.
+__assh_tunnels() {
+  local f v s p n k o
   for f in /proc/[0-9]*/comm; do
-    { read -r v <"$f"; } 2>/dev/null && [ "$v" = cat ] || continue
-    s='' p=''
+    { read -r v <"$f"; } 2>/dev/null && [ "$v" = cat ] && [ -O "$f" ] || continue
+    s='' p='' n='' k='' o=''
     while IFS= read -r -d '' v; do
-      case "$v" in SSH_AUTH_SOCK=*) s=${v#*=};; "ASSH_TUNNEL_PORT=$ASSH_PORT") p=1;; esac
+      case "$v" in
+        SSH_AUTH_SOCK=*) s=${v#*=};;
+        ASSH_TUNNEL_PORT=*) p=${v#*=};;
+        ASSH_TUNNEL_NAME=*) n=${v#*=};;
+        ASSH_TUNNEL_HOST_KEY=*) k=${v#*=};;
+        ASSH_TUNNEL_OS=*) o=${v#*=};;
+      esac
     done 2>/dev/null <"${f%%comm}environ"
-    if [ -n "$p" ] && [ -S "$s" ] && [ -O "$s" ]; then export ASSH_AGENT_SOCKET="$s"; return 0; fi
+    [ -S "$s" ] && [ -O "$s" ] && [[ $p =~ ^[0-9]+$ && $n$o =~ ^[A-Za-z0-9._-]*$ && $k =~ ^[A-Za-z0-9+/=\ -]*$ ]] || continue
+    "$@" && return
   done
-  return 0
+  return 1
 }
-export -f assh asscp __assh_mux __assh_drive __assh_agent
-export ASSH_AGENT_SOCKET=%s
-export ASSH_PORT=%d
-export ASSH_HOST=127.0.0.1 ASSH_USER=agent ASSH_TARGET_OS=%s
-export ASSH_HOST_KEY=%s
-export ASSH_SSH_COMMAND=%s
-export ASSH_SCP_COMMAND=%s
-export ASSH_CONNECTION_JSON=%s
+# The tunnel's forwarded agent socket changes when it reconnects, so it is
+# looked up before each call. Without /proc, keep the last known socket.
+__assh_agent() {
+  __assh_tunnels eval '[ "$p" = "$ASSH_PORT" ] && export ASSH_AGENT_SOCKET="$s"' || :
+}
+# Prints the tunnels, or with $2 those of that name.
+__assh_list() {
+  case "$#:${1-}" in 0:|1:--json|2:) ;; *) printf 'usage: assh list [--json]\n' >&2; return 2;; esac
+  [ -r /proc/self/environ ] || { printf 'assh: finding the tunnels needs /proc on the relay\n' >&2; return 1; }
+  local __assh_only=${2-}
+  # The calling script may have pipefail or errexit on.
+  { __assh_tunnels eval '[ "$n" = "${__assh_only:-$n}" ] && printf "%%s %%s %%s\n" "$p" "${n:-?}" "$k"; false' || :; } | command sort -n | {
+    local p n k f c j=[
+    [ -n "${1-}" ] || printf '  %%-5s  %%-20s  %%s\n' PORT NAME 'HOST KEY'
+    while read -r p n k; do
+      f=$(printf '%%s\n' "$k" | command ssh-keygen -lf - 2>/dev/null) || :
+      f=${f#* } f=${f%%%% *} c=' '
+      [ "$p" != "$ASSH_PORT" ] || [ "${k:-$ASSH_HOST_KEY}" != "$ASSH_HOST_KEY" ] || c='*'
+      if [ -z "${1-}" ]; then printf '%%s %%-5s  %%-20s  %%s\n' "$c" "$p" "$n" "${f:-${k:-?}}"; continue; fi
+      n=${n#\?} n=${n:+\"$n\"} f=${f:+\"$f\"} k=${k:+\"$k\"} c=${c# }
+      printf '%%s{"port":%%s,"name":%%s,"fingerprint":%%s,"host_key":%%s,"current":%%s}' "$j" "$p" "${n:-null}" "${f:-null}" "${k:-null}" "$([ -n "$c" ] && echo true || echo false)"
+      j=,
+    done
+    [ -z "${1-}" ] || printf '%%s]\n' "${j#,}"
+  }
+}
+# Points ASSH_* at the tunnel that $1 means, @NAME or @PORT; the caller has made
+# them local. Several devices can have one name, and then none of them is chosen.
+__assh_select() {
+  local t=${1#@} c=0 P='' K='' S='' O=''
+  __assh_tunnels eval 'case "$t" in "") ;; "$n"|"$p") c=$((c+1)) P=$p K=$k S=$s O=$o;; esac; false' || :
+  case "$c:$K" in
+    1:?*) __assh_use "$P" "$K" "$S" "$O"; return;;
+    1:) printf 'assh: the device on port %%s has an older assh, which does not publish the host key to verify\n' "$P" >&2;;
+    0:) printf 'assh: no device %%s here; connected devices:\n' "$1" >&2; __assh_list >&2;;
+    *) printf 'assh: %%s devices have the name %%s; give the port instead, as in @%%s:\n' "$c" "$t" "$P" >&2; __assh_list '' "$t" >&2;;
+  esac
+  return 255
+}
+# Sets ASSH_* for one tunnel: port, host key, agent socket, system.
+__assh_use() {
+  local o="%s"
+  export ASSH_PORT="$1" ASSH_HOST_KEY="$2" ASSH_AGENT_SOCKET="$3" ASSH_TARGET_OS="$4"
+  export ASSH_SSH_COMMAND="ssh $o -p $1 agent@127.0.0.1" ASSH_SCP_COMMAND="scp $o -P $1"
+  export ASSH_CONNECTION_JSON="{\"host\":\"127.0.0.1\",\"port\":$1,\"user\":\"agent\",\"host_key\":\"$2\",\"target_os\":\"$4\"}"
+}
+export -f assh asscp __assh_mux __assh_drive __assh_agent __assh_tunnels __assh_list __assh_select __assh_use
+__assh_use %d %s %s %s
+export ASSH_HOST=127.0.0.1 ASSH_USER=agent
 export ASSH_AGENT_HELP=%s
-export ASSH_FILE_CLIENT=%s`, shellQuote(connectionWriter), opts, c.RemotePort, opts, c.RemotePort, opts, c.RemotePort, shellQuote(c.AgentSocket), c.RemotePort, shellQuote(runtime.GOOS),
-		shellQuote(strings.TrimSpace(c.HostKey)), shellQuote(sshCommand), shellQuote(scpCommand), shellQuote(string(connection)), shellQuote(c.AgentHint()), shellQuote(filesvc.ClientScript)))
+export ASSH_FILE_CLIENT=%s`, selectDevice, shellQuote(connectionWriter), selectDevice, opts, c.RemotePort, shellQuote(strings.TrimSpace(c.HostKey)), shellQuote(c.AgentSocket), runtime.GOOS,
+		shellQuote(c.AgentHint()), shellQuote(filesvc.ClientScript)))
 }
+
+// selectDevice makes the rest of a helper reach the device that its first
+// argument names; ASSH_* have their old values again when the helper returns.
+const selectDevice = `local -x ASSH_PORT="$ASSH_PORT" ASSH_HOST_KEY="$ASSH_HOST_KEY" ASSH_AGENT_SOCKET ASSH_SSH_COMMAND ASSH_SCP_COMMAND ASSH_CONNECTION_JSON ASSH_TARGET_OS; __assh_select "$1" || return; shift`
 
 // withoutComments drops comment lines, which the relay does not need: the whole
 // script travels in one command line. No string in it has a line starting with #.

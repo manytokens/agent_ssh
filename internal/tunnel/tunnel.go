@@ -42,7 +42,9 @@ type Config struct {
 	// without an interactive login (start, run, --no-shell).
 	Forwards bool `json:"forwards,omitempty"`
 	// PTY starts with a fallback, before the normal connection has failed.
-	PTY          bool   `json:"pty,omitempty"`
+	PTY bool `json:"pty,omitempty"`
+	// Name labels this computer among the tunnels of a relay account.
+	Name         string `json:"-"`
 	ForwardAgent string `json:"-"`
 	HostKey      string `json:"-"`
 	// AgentSocket is the tunnel's forwarded agent on the relay when the login

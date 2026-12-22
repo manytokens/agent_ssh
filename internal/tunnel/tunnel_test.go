@@ -35,7 +35,7 @@ func TestRelayToolArgumentsSurviveBash(t *testing.T) {
 		t.Fatal(err)
 	}
 	capture := filepath.Join(dir, "capture")
-	c := Config{RemotePort: 22224}
+	c := Config{RemotePort: 22224, HostKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1/a"}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	command := exec.CommandContext(ctx, bash, "--noprofile", "--norc")
@@ -124,7 +124,7 @@ func TestRelayToolArgumentsSurviveBash(t *testing.T) {
 		}
 		data, _ := os.ReadFile(capture)
 		joined := strings.ReplaceAll(string(data), "\x00", " ")
-		if got := strings.Contains(joined, "ControlPath="); got != tc.mux || (got && !strings.Contains(joined, "ControlPath="+runtimeDir+"/assh-%C")) {
+		if got := strings.Contains(joined, "ControlPath="); got != tc.mux || (got && !strings.Contains(joined, "ControlPath="+runtimeDir+"/assh-22224-4XLz2qYjJa8CGmj3B1_a ")) {
 			t.Fatalf("mux %v: %q", tc.env, joined)
 		}
 		args := strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00")
@@ -234,7 +234,7 @@ func TestLoginCarriesCompressedRCFile(t *testing.T) {
 		t.Fatal("RemoteCommand does not carry the escaped login command")
 	}
 	// Windows limits a whole command line to 32767 characters.
-	if !strings.Contains(command, "__assh_decode() { printf %s ") || !strings.Contains(command, "--rcfile /dev/fd/9 -i") || len(command) > 16000 {
+	if !strings.Contains(command, "__assh_decode() { printf %s ") || !strings.Contains(command, "--rcfile /dev/fd/9 -i") || len(command) > 17000 {
 		t.Fatalf("login command (%d bytes): %.200s", len(command), command)
 	}
 	payload := command[strings.Index(command, "printf %s ")+len("printf %s "):]

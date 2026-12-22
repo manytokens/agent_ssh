@@ -119,3 +119,33 @@ func TestFallbackIsRememberedForADay(t *testing.T) {
 		check(damaged, "a", "relay")
 	}
 }
+
+func TestDeviceNames(t *testing.T) {
+	for name, want := range map[string]bool{"DESKTOP-1": true, "a.b_c": true, "x": true, strings.Repeat("x", 63): true,
+		"": false, "22222": false, "-": false, "my pc": false, "电脑": false, "a\n": false, "a'b": false, strings.Repeat("x", 64): false} {
+		if validName(name) != want {
+			t.Errorf("%q: valid is not %v", name, want)
+		}
+	}
+	for host, want := range map[string]string{"DESKTOP-1": "DESKTOP-1", "pc.example.com": "pc.example.com", "my pc's": "my-pc-s", "张三的电脑": "device", "张三-PC": "PC", "": "device", "123": "device-123",
+		strings.Repeat("x", 62) + "-yz": strings.Repeat("x", 62), strings.Repeat("1", 70): "device-" + strings.Repeat("1", 56)} {
+		if got := sanitizeName(host); got != want || !validName(got) {
+			t.Errorf("%q: %q, want %q", host, got, want)
+		}
+	}
+	// A setting is part of the configuration, a changed host name is not.
+	base := Options{Tunnel: tunnel.Config{Name: "host"}}
+	id := configurationID(base)
+	base.Tunnel.Name = "dhcp-host"
+	if configurationID(base) != id {
+		t.Error("the host name changes the configuration")
+	}
+	base.Name = "x"
+	if configurationID(base) == id {
+		t.Error("--name does not change the configuration")
+	}
+	base.Name, base.Tunnel.PTY = "", true
+	if configurationID(base) == id {
+		t.Error("--pty does not change the configuration")
+	}
+}

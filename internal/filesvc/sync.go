@@ -6,75 +6,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
-	"unicode/utf8"
 )
-
-// ignoreMatch supports ordered gitignore-style *, ?, **, !, anchored paths and
-// directory patterns. Explicit excludes are applied after source .gitignore.
-func ignoreMatch(pattern, rel string, dir bool) bool {
-	pattern = strings.TrimSpace(pattern)
-	if pattern == "" || strings.HasPrefix(pattern, "#") {
-		return false
-	}
-	pattern = strings.TrimPrefix(pattern, "!")
-	anchored := strings.HasPrefix(pattern, "/")
-	pattern = strings.TrimPrefix(pattern, "/")
-	directory := strings.HasSuffix(pattern, "/")
-	pattern = strings.TrimSuffix(pattern, "/")
-	var b strings.Builder
-	if anchored || strings.Contains(pattern, "/") {
-		b.WriteString("^")
-	} else {
-		b.WriteString("(^|/)")
-	}
-	for i := 0; i < len(pattern); i++ {
-		switch pattern[i] {
-		case '*':
-			if i+1 < len(pattern) && pattern[i+1] == '*' {
-				i++
-				if i+1 < len(pattern) && pattern[i+1] == '/' {
-					i++
-					b.WriteString("(?:.*/)?")
-				} else {
-					b.WriteString(".*")
-				}
-			} else {
-				b.WriteString("[^/]*")
-			}
-		case '?':
-			b.WriteString("[^/]")
-		default:
-			_, n := utf8.DecodeRuneInString(pattern[i:])
-			b.WriteString(regexp.QuoteMeta(pattern[i : i+n]))
-			i += n - 1
-		}
-	}
-	if directory {
-		if dir {
-			b.WriteString("($|/)")
-		} else {
-			b.WriteString("/")
-		}
-	} else {
-		b.WriteString("($|/)")
-	}
-	ok, _ := regexp.MatchString(b.String(), rel)
-	return ok
-}
-func excluded(rel string, dir bool, patterns []string) bool {
-	result := false
-	for _, p := range patterns {
-		if ignoreMatch(p, rel, dir) {
-			result = !strings.HasPrefix(strings.TrimSpace(p), "!")
-		}
-	}
-	return result
-}
 
 type syncResult struct {
 	DryRun           bool     `json:"dry_run"`
@@ -105,14 +42,21 @@ func (s *Service) sync(ctx context.Context, src, dst string, o options, out io.W
 	if data, e := os.ReadFile(filepath.Join(src, ".gitignore")); e == nil {
 		o.excludes = append(strings.Split(string(data), "\n"), o.excludes...)
 	}
+	rules := parseIgnore(o.excludes)
 	e := filepath.Walk(src, func(p string, i os.FileInfo, e error) error {
-		if e != nil {
-			return e
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if e = ctx.Err(); e != nil {
-			return e
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
 		}
-		rel, e := filepath.Rel(src, p)
+		if rel != "." && rules.excluded(filepath.ToSlash(rel), i != nil && i.IsDir()) {
+			if i != nil && i.IsDir() && rules.prunable(filepath.ToSlash(rel)) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if e != nil {
 			return e
 		}
@@ -125,10 +69,10 @@ func (s *Service) sync(ctx context.Context, src, dst string, o options, out io.W
 			}
 			return nil
 		}
-		if excluded(filepath.ToSlash(rel), i.IsDir(), o.excludes) {
-			return nil
+		target, e := finalTarget(filepath.Join(dst, rel))
+		if e != nil {
+			return e
 		}
-		target := filepath.Join(dst, rel)
 		if i.IsDir() {
 			if !o.dry {
 				return os.MkdirAll(target, 0755)
@@ -136,14 +80,14 @@ func (s *Service) sync(ctx context.Context, src, dst string, o options, out io.W
 			return nil
 		}
 		if !i.Mode().IsRegular() {
-			return errors.New("sync only supports regular files and directories")
+			return fmt.Errorf("sync only supports regular files and directories: %s", p)
 		}
 		if !o.dry {
-			lock, err := destinationLock(target)
+			release, err := s.reserveWrite(ctx, target, "", "put")
 			if err != nil {
 				return err
 			}
-			defer lock.Close()
+			defer release(false)
 		}
 		result.Files++
 		source, e := os.Open(p)
@@ -197,10 +141,10 @@ func (s *Service) sync(ctx context.Context, src, dst string, o options, out io.W
 					if !changed {
 						changed = true
 						if !o.dry {
-							if e := stage(target, options{size: size, block: o.block, fresh: true}, io.Discard); e != nil {
+							if _, e := stage(target, options{size: size, block: o.block, fresh: true}, io.Discard); e != nil {
 								return e
 							}
-							staged, e = openSafePart(target+".part", os.O_RDWR)
+							staged, e = openSafePart(stagedPath(target), os.O_RDWR)
 							if e != nil {
 								return e
 							}
@@ -226,7 +170,7 @@ func (s *Service) sync(ctx context.Context, src, dst string, o options, out io.W
 		if !changed && (existing == nil || func() bool { j, e := existing.Stat(); return e == nil && j.Size() != size }()) {
 			changed = true
 			if !o.dry {
-				if e = stage(target, options{size: size, block: o.block, fresh: true}, io.Discard); e != nil {
+				if _, e = stage(target, options{size: size, block: o.block, fresh: true}, io.Discard); e != nil {
 					return e
 				}
 			}
@@ -240,13 +184,10 @@ func (s *Service) sync(ctx context.Context, src, dst string, o options, out io.W
 					existing = nil
 				}
 				if staged != nil {
-					if e = staged.Sync(); e != nil {
-						return e
-					}
 					staged.Close()
 					staged = nil
 				}
-				if e = commit(target, options{hash: hex.EncodeToString(hash.Sum(nil))}, io.Discard); e != nil {
+				if e = commit(target, options{hash: hex.EncodeToString(hash.Sum(nil)), mode: i.Mode().Perm()}, io.Discard); e != nil {
 					return e
 				}
 			}

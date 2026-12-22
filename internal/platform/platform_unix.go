@@ -3,6 +3,7 @@
 package platform
 
 import (
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -23,6 +24,32 @@ func Lock(path string) (*os.File, error) {
 		return nil, err
 	}
 	return f, nil
+}
+
+// LockTemporary is Lock for a file that exists only while it is held. The
+// returned function removes it and releases the lock.
+func LockTemporary(path string) (func(), error) {
+	for {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			return nil, err
+		}
+		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			f.Close()
+			if errors.Is(err, syscall.EWOULDBLOCK) {
+				err = ErrLocked
+			}
+			return nil, err
+		}
+		// The previous holder may have removed the file between the open and the
+		// lock. A lock on a removed file excludes nobody, so try again.
+		held, heldErr := f.Stat()
+		named, namedErr := os.Stat(path)
+		if heldErr == nil && namedErr == nil && os.SameFile(held, named) {
+			return func() { os.Remove(path); f.Close() }, nil
+		}
+		f.Close()
+	}
 }
 
 func Detach(cmd *exec.Cmd)  { cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} }

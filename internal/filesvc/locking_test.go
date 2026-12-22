@@ -4,6 +4,10 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -17,6 +21,7 @@ func TestDirectoryTransfersRespectMemberLocksAcrossServices(t *testing.T) {
 	first, second := New(root), New(root)
 	defer first.Close()
 	defer second.Close()
+	second.takeover = 0
 	if err := first.Handle(context.Background(), []string{"fs", "stage", "dest/file", "--size", "3", "--transfer-id", "A"}, nil, io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +40,7 @@ func TestDirectoryTransfersRespectMemberLocksAcrossServices(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "busy") {
 		t.Fatalf("sync member bypassed lock: %v", err)
 	}
-	part, err := os.ReadFile(filepath.Join(root, "dest", "file.part"))
+	part, err := os.ReadFile(stagedPath(filepath.Join(root, "dest", "file")))
 	if err != nil || !bytes.Equal(part, make([]byte, 3)) {
 		t.Fatalf("staging bytes were modified: %v %v", part, err)
 	}
@@ -44,23 +49,21 @@ func TestDirectoryTransfersRespectMemberLocksAcrossServices(t *testing.T) {
 func TestCloseKeepsActiveTransferLockedUntilItReturns(t *testing.T) {
 	root := t.TempDir()
 	s := New(root)
-	release, err := s.reserveWrite(filepath.Join(root, "file"), "A", "stage")
+	path, _ := canonicalPath(filepath.Join(root, "file"))
+	release, err := s.reserveWrite(context.Background(), path, "A", "stage")
 	if err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
 	other := New(root)
 	defer other.Close()
-	if unlock, err := other.reserveWrite(filepath.Join(root, "file"), "B", "stage"); err == nil {
-		unlock(false)
-		t.Fatal("close released active destination")
+	if _, err := other.tryReserve(path, "B", "stage"); !errors.Is(err, errBusy) {
+		t.Fatal("close released active destination:", err)
 	}
 	release(true)
-	unlock, err := other.reserveWrite(filepath.Join(root, "file"), "B", "stage")
-	if err != nil {
+	if _, err := other.tryReserve(path, "B", "stage"); err != nil {
 		t.Fatal("active destination never released:", err)
 	}
-	unlock(true)
 }
 
 func TestSyncRejectsOverlappingDirectories(t *testing.T) {
@@ -101,7 +104,10 @@ func TestTransferReservationProtectsWholeUpload(t *testing.T) {
 	s := New(root)
 	defer s.Close()
 	request := func(service *Service, data []byte, args ...string) error {
-		return service.Handle(context.Background(), args, bytes.NewReader(data), io.Discard, io.Discard)
+		// A destination in use is waited for; a cancelled request shows it.
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		return service.Handle(ctx, args, bytes.NewReader(data), io.Discard, io.Discard)
 	}
 	stageA := []string{"fs", "stage", "file", "--size", "3", "--transfer-id", "A"}
 	if err := request(s, nil, stageA...); err != nil {
@@ -109,7 +115,7 @@ func TestTransferReservationProtectsWholeUpload(t *testing.T) {
 	}
 	for _, args := range [][]string{
 		{"fs", "stage", "file", "--size", "9", "--transfer-id", "B"},
-		{"put", "file"}, {"put", "file.part"},
+		{"put", "file"},
 		{"fs", "write", "file", "--size", "3", "--offset", "0", "--sha256", digest([]byte("bad"))},
 		{"fs", "write", "file", "--size", "3", "--offset", "0", "--sha256", digest([]byte("bad")), "--transfer-id", "B"},
 		{"fs", "abort", "file", "--transfer-id", "B"},
@@ -148,34 +154,99 @@ func TestTransferReservationProtectsWholeUpload(t *testing.T) {
 	if err := request(other, nil, stageA...); err != nil {
 		t.Fatal("abort did not release OS lock:", err)
 	}
+	// An identical target ends the upload at once.
+	if err := request(s, nil, "fs", "stage", "same", "--size", "0", "--transfer-id", "A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := request(s, nil, "fs", "commit", "same", "--sha256", digest(nil), "--transfer-id", "A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := request(s, nil, "fs", "stage", "same", "--size", "0", "--sha256", digest(nil), "--transfer-id", "B"); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.writes.held) != 0 {
+		t.Fatal("identical target stayed reserved")
+	}
 }
 
-func TestTransferExpiryAndCloseReleaseReservation(t *testing.T) {
+// The client of an interrupted upload never comes back: another upload takes
+// over after a pause, and the first one is told so if it does return.
+func TestAbandonedUploadGivesWay(t *testing.T) {
 	root := t.TempDir()
 	s := New(root)
 	defer s.Close()
-	path := filepath.Join(root, "target")
-	release, err := s.reserveWrite(path, "A", "stage")
+	s.takeover = 150 * time.Millisecond
+	handle := func(data string, args ...string) error {
+		return s.Handle(context.Background(), args, strings.NewReader(data), io.Discard, io.Discard)
+	}
+	if err := handle("", "fs", "stage", "file", "--size", "3", "--transfer-id", "A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := handle("yes", "fs", "write", "file", "--size", "3", "--offset", "0", "--sha256", digest([]byte("yes")), "--transfer-id", "A"); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	var staged struct{ Blocks []string }
+	var out bytes.Buffer
+	if err := s.Handle(context.Background(), []string{"fs", "stage", "file", "--size", "3", "--transfer-id", "B"}, nil, &out, io.Discard); err != nil {
+		t.Fatal("abandoned upload blocked its retry:", err)
+	}
+	if time.Since(started) < 100*time.Millisecond {
+		t.Fatal("took over an upload that was still in use")
+	}
+	if json.Unmarshal(out.Bytes(), &staged); len(staged.Blocks) != 1 || staged.Blocks[0] != digest([]byte("yes")) {
+		t.Fatal("the retry did not resume:", out.String())
+	}
+	if err := handle("", "fs", "commit", "file", "--sha256", digest([]byte("yes")), "--transfer-id", "A"); !errors.Is(err, errTaken) {
+		t.Fatal("first upload continued:", err)
+	}
+	if err := handle("", "fs", "commit", "file", "--sha256", digest([]byte("yes")), "--transfer-id", "B"); err != nil {
+		t.Fatal(err)
+	}
+	if err := handle("", "fs", "commit", "file", "--sha256", digest([]byte("yes")), "--transfer-id", "B"); !errors.Is(err, errExpired) {
+		t.Fatal("commit without a staged upload:", err)
+	}
+	canonical, err := canonicalPath(filepath.Join(root, "file"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	release(true)
-	key, _ := canonicalPath(path)
-	s.writes.Lock()
-	s.writes.leases[key].expires = time.Now().Add(-time.Second)
-	s.writes.Unlock()
-	s.expireLease(key, "A")
-	release, err = s.reserveWrite(path, "B", "stage")
+	unlock, err := destinationLock(canonical)
 	if err != nil {
-		t.Fatal("expired reservation retained:", err)
+		t.Fatal(err)
+	}
+	dir := filepath.Join(os.TempDir(), "assh-transfer-locks*", fmt.Sprintf("%x.lock", sha256.Sum256([]byte(canonical))))
+	if files, _ := filepath.Glob(dir); len(files) != 1 {
+		t.Fatal("lock file not found:", files)
+	}
+	unlock()
+	if files, _ := filepath.Glob(dir); len(files) != 0 {
+		t.Fatal("lock file left behind:", files)
+	}
+}
+
+func TestIdleUploadExpires(t *testing.T) {
+	root := t.TempDir()
+	s := New(root)
+	defer s.Close()
+	s.idle = 50 * time.Millisecond
+	path, _ := canonicalPath(filepath.Join(root, "target"))
+	release, err := s.reserveWrite(context.Background(), path, "A", "stage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if _, err := s.tryReserve(path, "B", "stage"); !errors.Is(err, errBusy) {
+		t.Fatal("expired during a request:", err)
 	}
 	release(true)
-	s.Close()
 	other := New(root)
 	defer other.Close()
-	release, err = other.reserveWrite(path, "C", "stage")
-	if err != nil {
-		t.Fatal("closed reservation retained:", err)
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, err = other.tryReserve(path, "B", "stage"); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("idle upload kept its destination:", err)
+		}
 	}
-	release(true)
 }

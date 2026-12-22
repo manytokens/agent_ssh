@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -70,6 +71,20 @@ func Lock(path string) (*os.File, error) {
 		return nil, err
 	}
 	return f, nil
+}
+
+// LockTemporary is Lock for a file that exists only while it is held. The
+// returned function releases the lock and removes the file. Windows refuses to
+// remove it while another process has it open, so a new holder never loses it.
+func LockTemporary(path string) (func(), error) {
+	f, err := Lock(path)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_LOCK_VIOLATION) || errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_IO_PENDING) {
+			err = ErrLocked
+		}
+		return nil, err
+	}
+	return func() { f.Close(); os.Remove(path) }, nil
 }
 
 func Detach(cmd *exec.Cmd) {

@@ -1,6 +1,7 @@
 package filesvc
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -50,68 +51,77 @@ func inside(parent, child string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func overlaps(a, b string) bool {
-	// Staging paths are reserved along with their final filename.
-	a, b = strings.TrimSuffix(a, ".part"), strings.TrimSuffix(b, ".part")
-	return inside(a, b) || inside(b, a)
-}
+// Timing of reservations. They are fields so that tests need not wait.
+const (
+	// An upload that sent nothing for this long gives way to another writer: its
+	// client is gone, for example with a dropped tunnel. It is also how long a
+	// writer waits for a busy destination.
+	takeoverAfter = 10 * time.Second
+	// An unfinished upload nobody competes with keeps its destination this long.
+	idleTimeout = 5 * time.Minute
+)
 
-type transferLease struct {
-	id      string
-	lock    *os.File
-	timer   *time.Timer
-	expires time.Time
+// reservation gives one writer a destination file. A chunked upload (with an
+// id) keeps it between its requests, any other write only while it runs.
+type reservation struct {
+	id     string
+	unlock func()
+	active bool
+	used   time.Time // when its last request ended
+	timer  *time.Timer
 }
 
 type writeLocks struct {
 	sync.Mutex
-	active map[string]bool
-	leases map[string]*transferLease
+	held   map[string]*reservation
 	closed bool
 }
 
-const transferIdleTimeout = 5 * time.Minute
+var (
+	errBusy    = errors.New("destination is busy with another transfer; retry after it finishes")
+	errTaken   = errors.New("another transfer took over this destination")
+	errExpired = errors.New("upload is not staged (it expired, or assh restarted); start it again")
+)
 
-// Directory operations additionally lock each actual file they write. This
-// shares the same lock namespace with single-file uploads in other profiles.
-func destinationLock(path string) (*os.File, error) {
-	path, err := canonicalPath(path)
-	if err != nil {
+// destinationLock excludes writers in other assh processes of this user. The
+// lock file is outside the destination and disappears with the lock.
+func destinationLock(canonical string) (func(), error) {
+	dir := "assh-transfer-locks"
+	if runtime.GOOS != "windows" {
+		// Unlike on Windows, the temporary directory is shared between users.
+		dir = fmt.Sprintf("%s-%d", dir, os.Getuid())
+	}
+	dir = filepath.Join(os.TempDir(), dir)
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	lockDir := filepath.Join(os.TempDir(), "assh-transfer-locks")
-	if err := os.MkdirAll(lockDir, 0700); err != nil {
-		return nil, err
+	unlock, err := platform.LockTemporary(filepath.Join(dir, fmt.Sprintf("%x.lock", sha256.Sum256([]byte(canonical)))))
+	if errors.Is(err, platform.ErrLocked) {
+		return nil, errBusy
 	}
-	digest := sha256.Sum256([]byte(strings.TrimSuffix(path, ".part")))
-	lock, err := platform.Lock(filepath.Join(lockDir, fmt.Sprintf("%x.lock", digest)))
 	if err != nil {
-		return nil, fmt.Errorf("destination is busy with another transfer: %w", err)
+		return nil, fmt.Errorf("lock destination: %w", err)
 	}
-	return lock, nil
+	return unlock, nil
 }
 
-func (s *Service) releaseLease(path string) {
-	if lease := s.writes.leases[path]; lease != nil {
-		lease.timer.Stop()
-		lease.lock.Close()
-		delete(s.writes.leases, path)
+// drop releases a reservation. The caller holds s.writes.
+func (s *Service) drop(path string, r *reservation) {
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+	r.unlock()
+	if s.writes.held[path] == r {
+		delete(s.writes.held, path)
 	}
 }
 
-func (s *Service) expireLease(path, id string) {
+func (s *Service) expire(path string, r *reservation) {
 	s.writes.Lock()
 	defer s.writes.Unlock()
-	if lease := s.writes.leases[path]; lease != nil && lease.id == id {
-		if remaining := time.Until(lease.expires); remaining > 0 {
-			lease.timer.Reset(remaining)
-			return
-		}
-		if s.writes.active[path] {
-			lease.timer.Reset(transferIdleTimeout)
-			return
-		}
-		s.releaseLease(path)
+	// The end of an active request restarts the timer.
+	if s.writes.held[path] == r && !r.active && time.Since(r.used) >= s.idle {
+		s.drop(path, r)
 	}
 }
 
@@ -119,72 +129,84 @@ func (s *Service) Close() error {
 	s.writes.Lock()
 	defer s.writes.Unlock()
 	s.writes.closed = true
-	for path := range s.writes.leases {
-		if !s.writes.active[path] {
-			s.releaseLease(path)
+	for path, r := range s.writes.held {
+		if !r.active {
+			s.drop(path, r)
 		}
 	}
 	return nil
 }
 
-// reserveWrite holds direct writes for their duration and tokenized uploads
-// across stage/write/commit RPCs. Conflicts fail without modifying .part.
-func (s *Service) reserveWrite(path, id, operation string) (func(bool), error) {
+// reserveWrite claims a destination file for one request. The returned
+// function ends the request; keep leaves the destination reserved for the
+// next request of the same upload. A busy destination is waited for.
+func (s *Service) reserveWrite(ctx context.Context, path, id, operation string) (func(keep bool), error) {
 	path, err := canonicalPath(path)
 	if err != nil {
 		return nil, err
 	}
+	deadline := time.Now().Add(s.takeover + time.Second)
+	for {
+		release, err := s.tryReserve(path, id, operation)
+		if !errors.Is(err, errBusy) || time.Now().After(deadline) {
+			return release, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+func (s *Service) tryReserve(path, id, operation string) (func(keep bool), error) {
 	s.writes.Lock()
 	defer s.writes.Unlock()
 	if s.writes.closed {
 		return nil, errors.New("file service closed")
 	}
-	if s.writes.active == nil {
-		s.writes.active = make(map[string]bool)
-		s.writes.leases = make(map[string]*transferLease)
-	}
-	for other := range s.writes.active {
-		if overlaps(path, other) {
-			return nil, errors.New("destination is busy with another file operation")
+	r := s.writes.held[path]
+	own := r != nil && id != "" && r.id == id
+	if !own && (operation == "write" || operation == "commit" || operation == "abort") {
+		if r != nil {
+			return nil, errTaken
 		}
-	}
-	for other, lease := range s.writes.leases {
-		if overlaps(path, other) && !(path == other && id != "" && id == lease.id) {
-			return nil, errors.New("destination is reserved by another transfer; retry after it finishes")
-		}
-	}
-	lease := s.writes.leases[path]
-	if id != "" && lease == nil && operation != "stage" && operation != "abort" {
-		return nil, errors.New("transfer expired or was not staged; restart the upload")
-	}
-	var lock *os.File
-	if lease == nil {
 		if operation == "abort" {
 			return func(bool) {}, nil
 		}
-		lock, err = destinationLock(path)
+		return nil, errExpired
+	}
+	if r != nil {
+		if r.active || (!own && time.Since(r.used) < s.takeover) {
+			return nil, errBusy
+		}
+		if !own {
+			s.drop(path, r)
+			r = nil
+		}
+	}
+	if r == nil {
+		unlock, err := destinationLock(path)
 		if err != nil {
 			return nil, err
 		}
-		if id != "" {
-			lease = &transferLease{id: id, lock: lock, expires: time.Now().Add(transferIdleTimeout)}
-			lease.timer = time.AfterFunc(transferIdleTimeout, func() { s.expireLease(path, id) })
-			s.writes.leases[path] = lease
+		r = &reservation{id: id, unlock: unlock}
+		if s.writes.held == nil {
+			s.writes.held = make(map[string]*reservation)
 		}
+		s.writes.held[path] = r
 	}
-	if lease != nil {
-		lease.expires = time.Now().Add(transferIdleTimeout)
-		lease.timer.Reset(transferIdleTimeout)
-	}
-	s.writes.active[path] = true
-	return func(success bool) {
+	r.active = true
+	return func(keep bool) {
 		s.writes.Lock()
 		defer s.writes.Unlock()
-		delete(s.writes.active, path)
-		if lease == nil {
-			lock.Close()
-		} else if s.writes.closed || (operation == "commit" && success) || operation == "abort" || (operation == "stage" && !success) {
-			s.releaseLease(path)
+		r.active, r.used = false, time.Now()
+		if !keep || id == "" || s.writes.closed {
+			s.drop(path, r)
+		} else if r.timer == nil {
+			r.timer = time.AfterFunc(s.idle, func() { s.expire(path, r) })
+		} else {
+			r.timer.Reset(s.idle)
 		}
 	}, nil
 }

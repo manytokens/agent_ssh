@@ -178,7 +178,7 @@ func TestSyncOnlyChangesAndExcludes(t *testing.T) {
 		t.Fatal("dry-run modified target")
 	}
 	// An abandoned unrelated .part cannot corrupt unchanged portions of local sync.
-	os.WriteFile(filepath.Join(dir, "dst", "f.part"), bytes.Repeat([]byte("z"), 8192), 0600)
+	os.WriteFile(stagedPath(filepath.Join(dir, "dst", "f")), bytes.Repeat([]byte("z"), 8192), 0600)
 	var actual syncResult
 	json.Unmarshal(call(t, s, nil, args...), &actual)
 	if actual.ChangedBlocks != plan.ChangedBlocks {
@@ -239,7 +239,7 @@ func TestRejectsAmbiguousTargets(t *testing.T) {
 	if e := s.Handle(context.Background(), []string{"fs", "stage", dir, "--size", "1"}, nil, &out, io.Discard); e == nil {
 		t.Fatal("staged a file over a directory")
 	}
-	if _, e := os.Stat(dir + ".part"); !os.IsNotExist(e) {
+	if _, e := os.Stat(stagedPath(dir)); !os.IsNotExist(e) {
 		t.Fatal("left a .part beside the directory")
 	}
 	if e := s.Handle(context.Background(), []string{"get", dir}, nil, &out, io.Discard); e == nil || !strings.Contains(e.Error(), "directory") {
@@ -275,5 +275,167 @@ func TestRejectsAmbiguousTargets(t *testing.T) {
 	}
 	if i, e := os.Stat(target); e != nil || !i.IsDir() {
 		t.Fatal("empty directory upload did not create the root")
+	}
+}
+
+// Every way of writing a file keeps the permissions of an existing target and
+// gives a new one the source's (BUG-6: everything became 0600).
+func TestWritesKeepPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permissions")
+	}
+	dir := t.TempDir()
+	s := New(dir)
+	defer s.Close()
+	mode := func(name string) os.FileMode {
+		t.Helper()
+		i, e := os.Stat(filepath.Join(dir, name))
+		if e != nil {
+			t.Fatal(e)
+		}
+		return i.Mode().Perm()
+	}
+	masked := func(m os.FileMode) os.FileMode {
+		f, e := os.OpenFile(filepath.Join(dir, "masked"), os.O_CREATE|os.O_EXCL, m)
+		if e != nil {
+			t.Fatal(e)
+		}
+		f.Close()
+		defer os.Remove(f.Name())
+		return mode("masked")
+	}
+	os.MkdirAll(filepath.Join(dir, "src"), 0755)
+	os.WriteFile(filepath.Join(dir, "src", "tool"), []byte("new"), 0600)
+	os.Chmod(filepath.Join(dir, "src", "tool"), 0755)
+	writers := map[string]func(){
+		"put": func() { call(t, s, []byte("new"), "put", "put/tool", "--mode", "755") },
+		"chunks": func() {
+			call(t, s, nil, "fs", "stage", "chunks/tool", "--size", "3")
+			call(t, s, []byte("new"), "fs", "write", "chunks/tool", "--offset", "0", "--size", "3", "--sha256", digest([]byte("new")))
+			call(t, s, nil, "fs", "commit", "chunks/tool", "--mode", "755", "--sha256", digest([]byte("new")))
+		},
+		"tar":  func() { call(t, s, call(t, s, nil, "get", "src", "--tar"), "put", "tar", "--tar") },
+		"sync": func() { call(t, s, nil, "sync", "src", "sync") },
+	}
+	for name, write := range writers {
+		target := filepath.Join(dir, name, "tool")
+		write()
+		if got := mode(name + "/tool"); got != masked(0755) {
+			t.Errorf("%s: new file has mode %o", name, got)
+		}
+		os.WriteFile(target, []byte("old"), 0600)
+		os.Chmod(target, 0641)
+		write()
+		if got := mode(name + "/tool"); got != 0641 {
+			t.Errorf("%s: existing file now has mode %o", name, got)
+		}
+		if b, _ := os.ReadFile(target); string(b) != "new" {
+			t.Errorf("%s: content %q", name, b)
+		}
+	}
+	call(t, s, nil, "put", "plain")
+	if got := mode("plain"); got != masked(0666) {
+		t.Errorf("no --mode: %o", got)
+	}
+}
+
+func TestOperandsAndPaths(t *testing.T) {
+	dir := t.TempDir()
+	s := New(dir)
+	defer s.Close()
+	precious := filepath.Join(dir, "precious")
+	os.WriteFile(precious, []byte("data"), 0600)
+	for _, args := range [][]string{
+		{"put", "precious", "copy"}, {"get", "precious", "copy"}, {"put"}, {"get"}, {"hash"}, {"sync", "a"},
+		{"fs", "ls", "a", "b"}, {"fs", "nonsense", "a"}, {"put", "newdir/"}, {"put", "x", "--mode", "999"},
+	} {
+		if e := s.Handle(context.Background(), args, strings.NewReader(""), io.Discard, io.Discard); e == nil {
+			t.Errorf("accepted %v", args)
+		}
+	}
+	if b, _ := os.ReadFile(precious); string(b) != "data" {
+		t.Fatal("source overwritten")
+	}
+	home, _ := os.UserHomeDir()
+	want := map[string]string{"~": home, "~/x": filepath.Join(home, "x"), "~x": filepath.Join(dir, "~x"), "x": filepath.Join(dir, "x")}
+	if runtime.GOOS == "windows" {
+		s.Workdir = `D:\work`
+		want = map[string]string{"d:": `D:\`, "/d": `D:\`, "/d/x": `D:\x`, "/D:/x": `D:\x`, `\x`: `D:\x`, "/tmp/x": `D:\tmp\x`, "x": `D:\work\x`, `~\x`: filepath.Join(home, "x"), `\\server\share\x`: `\\server\share\x`}
+	}
+	for p, w := range want {
+		if got := s.path(p); got != filepath.Clean(w) {
+			t.Errorf("%q resolves to %q, want %q", p, got, w)
+		}
+	}
+}
+
+func TestUploadsFollowTargetLinksAndSpareNeighbours(t *testing.T) {
+	dir := t.TempDir()
+	s := New(dir)
+	defer s.Close()
+	os.Mkdir(filepath.Join(dir, "real"), 0700)
+	os.WriteFile(filepath.Join(dir, "real", "rc"), []byte("old"), 0600)
+	os.WriteFile(filepath.Join(dir, "rc.part"), []byte("mine"), 0600)
+	if e := os.Symlink(filepath.Join("real", "rc"), filepath.Join(dir, "rc")); e != nil {
+		t.Skip(e)
+	}
+	os.Symlink("nowhere", filepath.Join(dir, "broken"))
+	call(t, s, []byte("new"), "put", "rc")
+	i, _ := os.Lstat(filepath.Join(dir, "rc"))
+	b, _ := os.ReadFile(filepath.Join(dir, "real", "rc"))
+	own, _ := os.ReadFile(filepath.Join(dir, "rc.part"))
+	if i.Mode()&os.ModeSymlink == 0 || string(b) != "new" || string(own) != "mine" {
+		t.Fatalf("link %v, target %q, neighbour %q", i.Mode(), b, own)
+	}
+	if e := s.Handle(context.Background(), []string{"put", "broken"}, strings.NewReader("x"), io.Discard, io.Discard); e == nil {
+		t.Fatal("wrote through a broken link")
+	}
+}
+
+func TestFindContinuesPastUnreadableDirectories(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		t.Skip("needs POSIX permissions and an ordinary user")
+	}
+	dir := t.TempDir()
+	os.Mkdir(filepath.Join(dir, "a"), 0)
+	os.WriteFile(filepath.Join(dir, "b"), nil, 0600)
+	s := New(dir)
+	var out, warnings bytes.Buffer
+	if e := s.Handle(context.Background(), []string{"fs", "find"}, nil, &out, &warnings); e != nil {
+		t.Fatal(e)
+	}
+	if !strings.Contains(out.String(), `"name":"b"`) || !strings.Contains(warnings.String(), "permission denied") {
+		t.Fatal(out.String(), warnings.String())
+	}
+}
+
+func TestWatchReportsFilesInNewDirectories(t *testing.T) {
+	dir := t.TempDir()
+	source := t.TempDir()
+	os.MkdirAll(filepath.Join(source, "tree", "sub"), 0700)
+	os.WriteFile(filepath.Join(source, "tree", "sub", "file"), nil, 0600)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	go func() { watch(ctx, dir, writer); writer.Close() }()
+	decoder := json.NewDecoder(reader)
+	var event map[string]any
+	if e := decoder.Decode(&event); e != nil {
+		t.Fatal(e)
+	}
+	// A moved directory arrives with its content; no event names the content.
+	if e := os.Rename(filepath.Join(source, "tree"), filepath.Join(dir, "tree")); e != nil {
+		t.Skip(e)
+	}
+	timer := time.AfterFunc(10*time.Second, cancel)
+	defer timer.Stop()
+	for {
+		if e := decoder.Decode(&event); e != nil {
+			t.Fatal("file in a new directory was not reported:", e)
+		}
+		if path, _ := event["path"].(string); filepath.Base(path) == "file" {
+			return
+		}
 	}
 }

@@ -51,6 +51,7 @@ def line(process, timeout=15):
         selector.close()
 
 
+PART = ".assh-part"
 windows = os.environ.get("ASSH_TARGET_OS") == "windows"
 namespace = {"__name__": "assh_embedded_client"}
 exec(compile(os.environ["ASSH_FILE_CLIENT"], "<assh-file-client>", "exec"), namespace)
@@ -84,15 +85,15 @@ try:
         source.write_bytes(changed)
         assert namespace["put"](str(source), dest)["changed_blocks"] == 1
 
-        # An identical target is skipped and a stale .part removed.
-        rpc(["put", dest + ".part"], b"stale")
+        # An identical target is skipped and stale staged data removed.
+        rpc(["put", dest + PART], b"stale")
         assert namespace["put"](str(source), dest)["unchanged"]
-        assert all(row["name"] != "数据.bin.part" for row in rpc(["fs", "ls", target])), "stale part kept"
+        assert all(row["name"] != "数据.bin" + PART for row in rpc(["fs", "ls", target])), "stale part kept"
         # Simulate an interrupted upload of a newer source: one corrupt staged block, two good ones.
         newer = changed[:block * 2] + b"d" * (len(changed) - block * 2)
         source.write_bytes(newer)
         corrupt = b"z" * block + newer[block:]
-        rpc(["put", dest + ".part"], corrupt)
+        rpc(["put", dest + PART], corrupt)
         resumed = namespace["put"](str(source), dest)
         assert resumed["changed_blocks"] == 1 and resumed["transferred_bytes"] == block, resumed
         changed = newer
@@ -101,10 +102,12 @@ try:
 
         download = relay / "download.bin"
         assert namespace["get"](dest, str(download), dry=True)["dry_run"]
-        assert not download.exists() and not pathlib.Path(str(download) + ".part").exists()
+        assert not download.exists() and not pathlib.Path(str(download) + PART).exists()
         namespace["get"](dest, str(download))
         assert download.read_bytes() == changed
-        pathlib.Path(str(download) + ".part").write_bytes(changed[:block] + b"x" * block + changed[block * 2:])
+        # An interrupted download of another version is completed.
+        download.write_bytes(b"old")
+        pathlib.Path(str(download) + PART).write_bytes(changed[:block] + b"x" * block + changed[block * 2:])
         assert namespace["get"](dest, str(download))["changed_blocks"] == 1
         assert download.read_bytes() == changed
         text = relay / "text.txt"

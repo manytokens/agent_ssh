@@ -28,13 +28,13 @@ func TestStagedFileLinksCannotModifyExternalData(t *testing.T) {
 				if kind == "symlink" {
 					link = os.Symlink
 				}
-				if err := link(external, target+".part"); err != nil {
+				if err := link(external, stagedPath(target)); err != nil {
 					t.Skipf("link unavailable: %v", err)
 				}
 				var err error
 				switch operation {
 				case "stage":
-					err = stage(target, options{size: 1, block: 1024}, io.Discard)
+					_, err = stage(target, options{size: 1, block: 1024}, io.Discard)
 				case "write":
 					err = writeChunk(target, options{size: 1, hash: partDigest([]byte("x"))}, bytes.NewBufferString("x"), io.Discard)
 				case "put":
@@ -43,7 +43,7 @@ func TestStagedFileLinksCannotModifyExternalData(t *testing.T) {
 					err = commit(target, options{hash: partDigest(original)}, io.Discard)
 				case "open":
 					var f *os.File
-					f, err = openSafePart(target+".part", os.O_RDWR)
+					f, err = openSafePart(stagedPath(target), os.O_RDWR)
 					if f != nil {
 						f.Close()
 					}
@@ -67,19 +67,15 @@ func TestSafeCommitHashMismatchRetainsPart(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target")
 	data := []byte("resumable")
-	if err := os.WriteFile(target+".part", data, 0600); err != nil {
+	if err := os.WriteFile(stagedPath(target), data, 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := commit(target, options{hash: partDigest([]byte("other"))}, io.Discard); err == nil {
 		t.Fatal("accepted mismatch")
 	}
-	got, err := os.ReadFile(target + ".part")
+	got, err := os.ReadFile(stagedPath(target))
 	if err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("lost resume: %q %v", got, err)
-	}
-	left, err := filepath.Glob(filepath.Join(dir, ".assh-commit-*"))
-	if err != nil || len(left) != 0 {
-		t.Fatal(left, err)
 	}
 	if err := commit(target, options{hash: partDigest(data)}, io.Discard); err != nil {
 		t.Fatal(err)

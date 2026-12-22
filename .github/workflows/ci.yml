@@ -13,6 +13,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
@@ -21,6 +22,32 @@ jobs:
           cache: true
       - run: go test -timeout 180s ./...
       - run: go vet ./...
+  race:
+    name: Race detector
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Otherwise every process waits a second at its exit, and the tests start hundreds.
+      GORACE: atexit_sleep_ms=0
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go test -race -timeout 300s ./...
+  end-to-end:
+    name: End to end (Linux, Docker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      # Prints the logs of assh and sshd when a check fails.
+      - run: bash tests/integration/linux.sh
   build:
     name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
     strategy:
@@ -52,6 +79,7 @@ jobs:
             goarch: arm64
             extension: ''
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     env:
       GOOS: ${{ matrix.goos }}
       GOARCH: ${{ matrix.goarch }}

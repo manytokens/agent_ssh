@@ -1,4 +1,4 @@
-"""Run inside the Linux relay against the Windows machine through its tunnel."""
+"""Run inside the Linux relay against the connected computer through its tunnel."""
 import argparse
 import hashlib
 import os
@@ -23,6 +23,8 @@ host_key = (fixtures / args.state / "host_ed25519.pub").read_text().strip()
 (private / "known_hosts").write_text(f"[127.0.0.1]:{args.port} {host_key}\n")
 common = ["-i", str(private / "key"), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={private / 'known_hosts'}", "-o", "ConnectTimeout=5"]
 target = "agent@127.0.0.1"
+# Set in a login; windows.ps1 also runs these checks outside of one.
+windows = os.environ.get("ASSH_TARGET_OS", "windows") == "windows"
 if args.agent_socket:
     os.environ["SSH_AUTH_SOCK"] = args.agent_socket
     common = ["-F", "none", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
@@ -46,18 +48,23 @@ def run(command, expected=0, stdin=None):
     return result.stdout.decode("utf-8")
 
 
+def shell(powershell, bash):
+    return powershell if windows else bash
+
+
 def check(label, fn):
     fn()
     print(f"PASS {label}", flush=True)
 
 
 def commands():
-    assert run("[Console]::Write('你好 agent_ssh')") == "你好 agent_ssh"
+    assert run(shell("[Console]::Write('你好 agent_ssh')", "printf '你好 agent_ssh'")) == "你好 agent_ssh"
     run("exit 7", expected=7)
-    run("& cmd.exe /d /c 'exit 9'", expected=9)
-    run("Write-Error 'expected-error'", expected=1)
-    assert run("[Console]::Write([Console]::In.ReadToEnd())", stdin="输入 stdin\n".encode()) == "输入 stdin\n"
-    assert "中文 空格" in run("$p=Join-Path (Get-Location) '中文 空格'; New-Item -ItemType Directory -Force -Path $p | Out-Null; [Console]::Write($p)")
+    run(shell("& cmd.exe /d /c 'exit 9'", "sh -c 'exit 9'"), expected=9)
+    run(shell("Write-Error 'expected-error'", "false"), expected=1)
+    assert run(shell("[Console]::Write([Console]::In.ReadToEnd())", "cat"), stdin="输入 stdin\n".encode()) == "输入 stdin\n"
+    assert "中文 空格" in run(shell("$p=Join-Path (Get-Location) '中文 空格'; New-Item -ItemType Directory -Force -Path $p | Out-Null; [Console]::Write($p)",
+                                "mkdir -p '中文 空格'; cd '中文 空格'; pwd"))
 
 
 def files():
@@ -69,16 +76,16 @@ def files():
     subprocess.run([*scp, str(source), remote], check=True, timeout=25, capture_output=True)
     subprocess.run([*scp, remote, str(result)], check=True, timeout=25, capture_output=True)
     assert hashlib.sha256(result.read_bytes()).digest() == hashlib.sha256(payload).digest()
-    run("Remove-Item -LiteralPath '中文 空格' -Recurse -Force")
+    run(shell("Remove-Item -LiteralPath '中文 空格' -Recurse -Force", "rm -r '中文 空格'"))
 
 
 def absolute_paths_and_sftp_exit():
-    base = run("[Console]::Write((Get-Location).Path.Replace([char]92,[char]47))")
+    base = run(shell("[Console]::Write((Get-Location).Path.Replace([char]92,[char]47))", 'printf %s "$PWD"'))
     payload = private / "absolute-source.bin"
     payload.write_bytes(bytes(range(256)) * 4096)
     # The upstream SFTP server takes Windows drives as /D:/... (asscp rewrites
     # D:/... to that form; raw scp/sftp callers write it themselves).
-    for prefix in ("/" + base, "/" + base[0].lower() + base[1:]):
+    for prefix in ("/" + base, "/" + base[0].lower() + base[1:]) if windows else (base,):
         remote_path = prefix + "/绝对 路径.bin"
         scp = ["scp", *common, "-P", str(args.port)]
         remote = target + ":" + remote_path
@@ -111,7 +118,7 @@ def port():
 
 
 def forwarding():
-    # An inner SSH -R binds on Windows and forwards back to the Linux agent.
+    # An inner SSH -R binds on the computer and forwards back to the relay.
     echo = socket.socket()
     echo.bind(("127.0.0.1", 0))
     echo.listen()
@@ -125,17 +132,26 @@ def forwarding():
 
     thread = threading.Thread(target=echo_once, daemon=True)
     thread.start()
-    remote_port = int(run("$l=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0); $l.Start(); [Console]::Write($l.LocalEndpoint.Port); $l.Stop()"))
+    remote_port = int(run(shell("$l=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0); $l.Start(); [Console]::Write($l.LocalEndpoint.Port); $l.Stop()",
+                                "python3 -c 'import socket; print(socket.create_server((\"127.0.0.1\", 0)).getsockname()[1])'")))
     forward = subprocess.Popen([*ssh, "-N", "-o", "ExitOnForwardFailure=yes", "-R", f"127.0.0.1:{remote_port}:127.0.0.1:{echo.getsockname()[1]}", target], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     local_port = port()
     local = subprocess.Popen([*ssh, "-N", "-o", "ExitOnForwardFailure=yes", "-L", f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}", target], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
-        time.sleep(1)
-        assert forward.poll() is None, forward.communicate()
-        assert local.poll() is None, local.communicate()
-        with socket.create_connection(("127.0.0.1", local_port), timeout=5) as c:
-            c.sendall(b"nested-forward-roundtrip")
-            assert c.recv(128) == b"nested-forward-roundtrip"
+        # Refused or closed at once until both forwards are ready.
+        deadline, answer = time.monotonic() + 15, b""
+        while not answer:
+            assert time.monotonic() < deadline, "nested forward not ready"
+            time.sleep(0.2)
+            assert forward.poll() is None, forward.communicate()
+            assert local.poll() is None, local.communicate()
+            try:
+                with socket.create_connection(("127.0.0.1", local_port), timeout=5) as c:
+                    c.sendall(b"nested-forward-roundtrip")
+                    answer = c.recv(128)
+            except ConnectionError:
+                pass
+        assert answer == b"nested-forward-roundtrip", answer
         thread.join(timeout=5)
         assert not thread.is_alive()
     finally:
@@ -144,13 +160,14 @@ def forwarding():
             process.wait(timeout=5)
     # The -R listener belongs to the inner connection and must be released.
     time.sleep(0.3)
-    assert run(f"$l=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,{remote_port}); $l.Start(); $l.Stop(); [Console]::Write('released')") == "released"
+    assert run(shell(f"$l=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,{remote_port}); $l.Start(); $l.Stop(); [Console]::Write('released')",
+                     f"python3 -c 'import socket; socket.create_server((\"127.0.0.1\", {remote_port}))' && printf released")) == "released"
 
 
 try:
-    check("PowerShell UTF-8, exit status, errors, stdin and space paths", commands)
+    check("UTF-8, exit status, errors, stdin and space paths", commands)
     check("OpenSSH SCP/SFTP 2 MiB binary roundtrip with Chinese/space paths", files)
-    check("Windows absolute SCP/SFTP paths, rename/remove, bye, EOF, batch exit and failure status", absolute_paths_and_sftp_exit)
+    check("absolute SCP/SFTP paths, rename/remove, bye, EOF, batch exit and failure status", absolute_paths_and_sftp_exit)
     check("inner SSH -L/-R nested roundtrip and mapping cleanup", forwarding)
 finally:
     shutil.rmtree(private)

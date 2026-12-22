@@ -286,7 +286,12 @@ Each entry carries the exit code, error and duration. Input data is never logged
 ```sh
 go build ./... && go vet ./... && go test -timeout 90s ./...
 GOOS=windows go build -o bin/assh.exe ./cmd/assh
+tests/integration/linux.sh           # end to end, on Linux with Docker
 ```
+
+CI runs all of these on every push, and the unit tests also with the race detector (`GORACE=atexit_sleep_ms=0 go test -race ./...`).
+
+`tests/integration/linux.sh` builds assh, starts a computer and a relay as two containers and takes about half a minute. It covers the interactive login with all tools over SSH and MCP, reconnection after a cut connection and after a restart of sshd, the PTY fallback on a network that drops low-priority packets, and that no process is left. When a check fails it prints the logs. Give it a binary to test that one, and set `ASSH_E2E_PREFIX` to run it twice at a time. It removes its containers.
 
 `tests/integration/windows.ps1`, run in PowerShell 7 on Windows, builds everything and starts a disposable Docker OpenSSH relay. It then exercises the real path **Windows client → relay → embedded SSH**:
 

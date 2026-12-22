@@ -401,6 +401,13 @@ assert resumed['files']==resumed['changed_files']==31 and len(starts)==3 and Non
 for f in (root/'many').rglob('*'):
     if f.is_file(): assert (relay/'resumed'/f.relative_to(root/'many')).read_bytes()==f.read_bytes(),f
 assert c.tar_get('many',str(relay/'resumed'))['changed_files']==0
+# What a bash without the helper prints is no socket. That of Windows without a
+# WSL distribution prints a message in UTF-16.
+run=subprocess.run;os.environ['ASSH_AGENT_SOCKET']='before'
+for code,out,want in ((1,b'W\0S\0L\0','before'),(0,b'W\0S\0L\0','before'),(1,b'text','before'),(0,b'/tmp/after','/tmp/after')):
+    subprocess.run=lambda *a,**k:subprocess.CompletedProcess(a,code,out)
+    c.Patience().wait(c.Disconnected('gone'));assert os.environ['ASSH_AGENT_SOCKET']==want,(code,out)
+subprocess.run=run
 # Pipes can be read once.
 if os.name!='nt':
     for size in (5,c.BLOCK*2):

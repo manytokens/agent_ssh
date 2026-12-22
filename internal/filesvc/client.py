@@ -60,9 +60,10 @@ class Patience:
         time.sleep(self.pause); self.pause = min(self.pause * 2, 5)
         # The forwarded agent has a new socket after a reconnect; the shell's
         # own helper knows how to find it.
-        try: found = subprocess.run(['bash', '-c', '__assh_agent && printf %s "$ASSH_AGENT_SOCKET"'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
-        except OSError: return
-        if found: os.environ['ASSH_AGENT_SOCKET'] = os.fsdecode(found)
+        try:
+            found = subprocess.run(['bash', '-c', '__assh_agent && printf %s "$ASSH_AGENT_SOCKET"'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            if not found.returncode and found.stdout: os.environ['ASSH_AGENT_SOCKET'] = os.fsdecode(found.stdout)
+        except (OSError, ValueError): pass  # no bash, or one that prints something else
 
 def rpc(args, data=None, raw=False):
     global _connected

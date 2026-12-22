@@ -229,7 +229,7 @@ func Main(args []string) error {
 		if *jsonOutput {
 			return printJSON(s)
 		}
-		showStatus(s)
+		newDisplay().status(s)
 		return nil
 	case "stop":
 		if len(positionals) != 0 {
@@ -355,28 +355,6 @@ func absolutePath(path string) (string, error) {
 	return filepath.Abs(path)
 }
 
-func showStatus(s Status) {
-	fmt.Fprintf(consoleOutput, "%s", s.Phase)
-	if s.Destination != "" {
-		// ASCII only: a console on a legacy code page (e.g. 936) garbles dashes and arrows.
-		fmt.Fprintf(consoleOutput, " - %s -> %s", s.Destination, s.RemoteAddress)
-	}
-	fmt.Fprintln(consoleOutput)
-	if s.Name != "" {
-		fmt.Fprintln(consoleOutput, "Name:", s.Name)
-	}
-	if s.DeviceID != "" {
-		fmt.Fprintln(consoleOutput, "Device:", s.DeviceID)
-	}
-	if s.RelayCommand != "" {
-		fmt.Fprintln(consoleOutput, "In the assh SSH session: assh 'Get-Location'")
-		fmt.Fprintln(consoleOutput, "Other relay sessions:", s.RelayCommand)
-	}
-	if s.LastError != "" {
-		fmt.Fprintln(consoleOutput, "Last error:", s.LastError)
-	}
-}
-
 // plainLogin is ssh with the given arguments, for verifying the relay's host
 // key and setting up key or agent login before the first assh connection.
 func plainLogin(sshPath string, args []string) error {
@@ -451,7 +429,7 @@ func start(opts Options) error {
 		if current.ConfigurationID != configurationID(opts) {
 			return errors.New("profile already runs with different settings; stop it first or use another --state-dir")
 		}
-		showStatus(current)
+		newDisplay().status(current)
 		if current.Phase != "online" {
 			return errors.New("background tunnel is reconnecting; inspect status or assh.log")
 		}
@@ -512,7 +490,9 @@ func start(opts Options) error {
 	// on Windows and after the parent exits (the OS adopts the background child).
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
-	patience := newPatience(opts.Tunnel)
+	display := newDisplay()
+	defer display.stop()
+	patience := newPatience(opts.Tunnel, display)
 	for {
 		s, err := getStatus(opts.StateDir)
 		if patience.over(s) {
@@ -522,7 +502,7 @@ func start(opts Options) error {
 			if s.ConfigurationID != configurationID(opts) {
 				return errors.New("profile was concurrently started with different settings; stop it first or choose another --state-dir")
 			}
-			showStatus(s)
+			display.connected(s, opts.Tunnel, false)
 			return nil
 		}
 		select {

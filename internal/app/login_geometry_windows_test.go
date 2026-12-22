@@ -62,7 +62,7 @@ func TestLoginTerminalGeometry(t *testing.T) {
 		defer mu.Unlock()
 		t.Fatalf("missing %q: %s", marker, output.String())
 	}
-	wait("Use assh help")
+	wait("assh help")
 	// Ensure the final initialization command has completed before typing.
 	time.Sleep(300 * time.Millisecond)
 	io.WriteString(p, "printf '\\nGEOMETRY_START '; stty size\r")

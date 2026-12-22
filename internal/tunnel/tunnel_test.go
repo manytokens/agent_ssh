@@ -292,6 +292,10 @@ func TestLoginCommandStartsAsshShell(t *testing.T) {
 			t.Fatalf("missing %q in %s", want, text)
 		}
 	}
+	welcome := "it's 100%s \x1b[1mready\x1b[m\n"
+	if rc := (Config{Welcome: welcome}).LoginRC(); !strings.HasSuffix(rc, "\nprintf %s "+shellQuote(welcome)+"\n") {
+		t.Fatalf("no welcome: %q", rc[len(rc)-80:])
+	}
 	if strings.Count(text, "PROFILE_ONCE") != 1 {
 		t.Fatalf("profile loaded %d times: %s", strings.Count(text, "PROFILE_ONCE"), text)
 	}

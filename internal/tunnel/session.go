@@ -336,8 +336,8 @@ except BaseException:
 print(path)
 print('assh: saved connection snapshot; the forwarded agent socket expires when this connection closes',file=sys.stderr)`
 
-// AgentHint is printed at the end of the interactive login. It remains
-// queryable in the environment for agents which did not observe the welcome.
+// AgentHint is printed at the end of the interactive login, if there is no
+// Welcome. It stays in the environment for agents.
 func (c Config) AgentHint() string {
 	shell := "Commands run in Bash."
 	if runtime.GOOS == "windows" {
@@ -378,7 +378,11 @@ logout() { exit "$@"; }
 
 // LoginRC is the rcfile of the interactive login Bash.
 func (c Config) LoginRC() string {
-	return loginProfile + c.RelayShellScript() + "\nprintf '%s' \"$ASSH_AGENT_HELP\"\n"
+	welcome := `"$ASSH_AGENT_HELP"`
+	if c.Welcome != "" {
+		welcome = shellQuote(c.Welcome)
+	}
+	return loginProfile + c.RelayShellScript() + "\nprintf %s " + welcome + "\n"
 }
 
 // LoginCommand is the remote command of the interactive login. The relay's

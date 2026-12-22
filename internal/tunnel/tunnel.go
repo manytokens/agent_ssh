@@ -43,6 +43,8 @@ type Config struct {
 	Forwards bool `json:"forwards,omitempty"`
 	// PTY starts with a fallback, before the normal connection has failed.
 	PTY bool `json:"pty,omitempty"`
+	// Welcome is what the login shell prints when it is ready, if not AgentHint.
+	Welcome string `json:"-"`
 	// Name labels this computer among the tunnels of a relay account.
 	Name         string `json:"-"`
 	ForwardAgent string `json:"-"`

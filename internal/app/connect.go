@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 
@@ -25,39 +24,38 @@ func rotate(path string) {
 // patience limits the wait for the first connection. Each PTY fallback, tried
 // after an attempt that got no answer, extends it once.
 type patience struct {
+	display  *display
 	tunnel   tunnel.Config
 	deadline time.Time
 	tried    map[string]bool
 	started  bool
 }
 
-func newPatience(c tunnel.Config) *patience {
+func newPatience(c tunnel.Config, d *display) *patience {
 	// The next attempt follows about a second after the last.
-	return &patience{tunnel: c, deadline: time.Now().Add(c.AttemptTime() + 2*time.Second), tried: map[string]bool{c.Fallback: true}}
+	return &patience{display: d, tunnel: c, deadline: time.Now().Add(c.AttemptTime() + 2*time.Second), tried: map[string]bool{c.Fallback: true}}
 }
 
 // over also tells the user when the tunnel starts with a fallback or turns to
 // one, and why.
 func (p *patience) over(s Status) bool {
 	if s.Attempt == 0 { // no attempt yet, or no answer from the service
+		p.display.wait(p.tunnel, s)
 		return time.Now().After(p.deadline)
 	}
 	if !p.started && p.tunnel.Fallback != "" {
-		fmt.Fprintln(consoleOutput, "assh: "+p.tunnel.StartMessage())
+		p.display.notice(busy, p.tunnel.StartMessage(), "")
 	}
 	p.started = true
 	if s.Fallback != p.tunnel.Fallback {
-		message := "assh: " + tunnel.FallbackMessage(p.tunnel.Fallback, s.Fallback)
+		p.display.notice(warn, tunnel.FallbackMessage(p.tunnel.Fallback, s.Fallback), s.LastError)
 		p.tunnel.Fallback = s.Fallback
-		if reason := strings.Join(strings.Fields(s.LastError), " "); reason != "" {
-			message += " (" + reason + ")"
-		}
-		fmt.Fprintln(consoleOutput, message)
 		if !p.tried[s.Fallback] {
 			p.tried[s.Fallback] = true
 			p.deadline = time.Now().Add(p.tunnel.AttemptTime() + 4*time.Second)
 		}
 	}
+	p.display.wait(p.tunnel, s)
 	return time.Now().After(p.deadline)
 }
 
@@ -88,7 +86,9 @@ func connect(opts Options) error {
 	defer func() { cancel(); <-done }()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
-	patience := newPatience(opts.Tunnel)
+	display := newDisplay()
+	defer display.stop()
+	patience := newPatience(opts.Tunnel, display)
 	for {
 		select {
 		case <-done:
@@ -106,8 +106,9 @@ func connect(opts Options) error {
 			if err != nil || s.PID != os.Getpid() || s.Phase != "online" {
 				continue
 			}
-			showStatus(s)
 			c := opts.Tunnel
+			display.connected(s, c, true)
+			c.Welcome = display.welcome(s)
 			c.ForwardAgent, c.HostKey = s.AgentEndpoint, s.HostKey
 			c.RemotePort, c.AgentSocket, c.Fallback = s.RemotePort, s.AgentSocket, s.Fallback
 			// An explicit stop also ends the interactive login.

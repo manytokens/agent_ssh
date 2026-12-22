@@ -57,12 +57,31 @@ func (c Config) FirstFallback(remembered string) string {
 	return c.nextFallback()
 }
 
+// FallbackWay tells where the PTY connection runs, or nothing without one.
+func (c Config) FallbackWay() string {
+	switch c.Fallback {
+	case viaJump:
+		return "through the jump host"
+	case viaRelay:
+		return "to the relay"
+	}
+	return ""
+}
+
+// JumpHosts are the names of the jump hosts, without users.
+func (c Config) JumpHosts() (hosts []string) {
+	if c.Jump == "" || c.Jump == "none" {
+		return nil
+	}
+	for _, host := range strings.Split(c.Jump, ",") {
+		hosts = append(hosts, strings.TrimPrefix(host[strings.LastIndex(host, "@")+1:], "ssh://"))
+	}
+	return hosts
+}
+
 // StartMessage tells that a start uses a fallback at once, and why.
 func (c Config) StartMessage() string {
-	way := " to the relay"
-	if c.Fallback == viaJump {
-		way = " through the jump host"
-	}
+	way := " " + c.FallbackWay()
 	if c.PTY {
 		return "starting with a PTY connection" + way + ", as --pty asks"
 	}

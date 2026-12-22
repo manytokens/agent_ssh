@@ -13,10 +13,7 @@ import (
 
 func TestPatienceAnnouncesAndAwaitsFallback(t *testing.T) {
 	var out bytes.Buffer
-	previous := consoleOutput
-	consoleOutput = &out
-	t.Cleanup(func() { consoleOutput = previous })
-	p := newPatience(tunnel.Config{ConnectTimeout: 10})
+	p := newPatience(tunnel.Config{ConnectTimeout: 10}, &display{out: &out})
 	if p.over(Status{Attempt: 1}) || out.Len() != 0 {
 		t.Fatal(out.String())
 	}
@@ -41,9 +38,6 @@ func TestPatienceAnnouncesAndAwaitsFallback(t *testing.T) {
 
 func TestPatienceTellsHowItStarts(t *testing.T) {
 	var out bytes.Buffer
-	previous := consoleOutput
-	consoleOutput = &out
-	t.Cleanup(func() { consoleOutput = previous })
 	for _, tc := range []struct {
 		tunnel tunnel.Config
 		want   string
@@ -54,7 +48,7 @@ func TestPatienceTellsHowItStarts(t *testing.T) {
 			"(the normal connection timed out at 2026-01-02 03:04 and is tried first again after 2026-01-03 03:04)\n"},
 	} {
 		out.Reset()
-		p := newPatience(tc.tunnel)
+		p := newPatience(tc.tunnel, &display{out: &out})
 		// The service does not answer at first; later answers repeat nothing.
 		for _, s := range []Status{{Phase: "stopped"}, {Attempt: 1, Fallback: tc.tunnel.Fallback}, {Phase: "stopped"}, {Attempt: 1, Fallback: tc.tunnel.Fallback}} {
 			if p.over(s) {

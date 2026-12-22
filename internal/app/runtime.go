@@ -52,7 +52,10 @@ type Status struct {
 	WorkDir         string `json:"work_dir,omitempty"`
 	Attempt         int    `json:"attempt,omitempty"`
 	// Fallback names the server whose PTY carries the connection, if one does.
-	Fallback    string             `json:"pty_fallback,omitempty"`
+	Fallback string `json:"pty_fallback,omitempty"`
+	// Beside lists the fallbacks that are tried beside that one, or beside the
+	// normal connection.
+	Beside      []string           `json:"pty_fallbacks_beside,omitempty"`
 	LastError   string             `json:"last_error,omitempty"`
 	ErrorCode   string             `json:"error_code,omitempty"`
 	Metrics     telemetry.Snapshot `json:"metrics"`
@@ -243,7 +246,7 @@ func runContext(parent context.Context, opts Options, diagnostics io.Writer) err
 			status.Phase, status.Attempt, status.LastError, status.UpdatedAt = u.Phase, u.Attempt, u.Error, time.Now().UTC()
 			status.ErrorCode = telemetry.Classify(u.Error)
 			events.Emit(telemetry.Event{Phase: u.Phase, Error: u.Error, ErrorCode: status.ErrorCode, Port: u.RemotePort})
-			status.AgentSocket, status.Fallback = u.AgentSocket, u.Fallback
+			status.AgentSocket, status.Fallback, status.Beside = u.AgentSocket, u.Fallback, u.Beside
 			status.RemotePort = u.RemotePort
 			if u.RemotePort > 0 {
 				status.RemoteAddress = fmt.Sprintf("127.0.0.1:%d", u.RemotePort)

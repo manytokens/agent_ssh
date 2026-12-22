@@ -23,8 +23,8 @@ import (
 // of that. No option of the client changes it. The fallback therefore carries
 // the connection inside another one, which has nothing but a terminal session
 // (marked as interactive) that connects it to the relay's sshd with nc or Bash.
-// Which server's packets get lost is unknown, so the last jump host is tried
-// first and then the relay itself.
+// Which server's packets get lost is unknown, so it is tried on the last jump
+// host and on the relay itself (see race).
 const (
 	viaJump  = "jump"
 	viaRelay = "relay"
@@ -39,22 +39,12 @@ const proxyMarker = "ASSH_PTY_READY"
 // begins with the fallback that worked instead. Then the network gets a new chance.
 const FallbackMemory = 24 * time.Hour
 
-func (c Config) nextFallback() string {
-	switch {
-	case c.Fallback == "" && c.Jump != "" && c.Jump != "none":
-		return viaJump
-	case c.Fallback == viaRelay:
-		return ""
-	}
-	return viaRelay
-}
-
 // FirstFallback is the fallback for a start: the remembered one, if any.
 func (c Config) FirstFallback(remembered string) string {
 	if remembered == viaRelay {
 		return viaRelay
 	}
-	return c.nextFallback()
+	return c.fallbacks()[0]
 }
 
 // FallbackWay tells where the PTY connection runs, or nothing without one.
@@ -90,17 +80,33 @@ func (c Config) StartMessage() string {
 		c.Failed.Local().Format(minute) + " and is tried first again after " + c.Failed.Add(FallbackMemory).Local().Format(minute) + ")"
 }
 
-// FallbackMessage tells how the next attempt connects, after one with last.
-func FallbackMessage(last, next string) string {
-	switch {
-	case next == viaJump:
-		return "connection timed out; falling back to a PTY connection through the jump host"
-	case next == viaRelay && last == viaJump:
-		return "the PTY connection through the jump host did not work; trying a PTY connection to the relay"
-	case next == viaRelay:
-		return "connection timed out; falling back to a PTY connection to the relay"
+// FallbackMessage tells that the next attempt prefers another way.
+func FallbackMessage(next string) string {
+	if next == "" {
+		return "the PTY connection did not work; trying the normal connection"
 	}
-	return "the PTY connection did not work; trying the normal connection"
+	return "connection timed out; falling back to a PTY connection " + Config{Fallback: next}.FallbackWay()
+}
+
+// BesideMessage tells that an attempt which takes long also uses a fallback.
+func BesideMessage(way string) string {
+	return "no connection yet; falling back to a PTY connection " + Config{Fallback: way}.FallbackWay() + " as well"
+}
+
+// WonMessage tells which of several ways an attempt has connected.
+func WonMessage(way string) string {
+	if way == "" {
+		return "the normal connection was the first to work and is used"
+	}
+	return "the PTY connection " + Config{Fallback: way}.FallbackWay() + " was the first to work and is used"
+}
+
+// fellSilent reports a normal connection that got online and then lost its
+// answers, as where low priority packets get lost. One that has worked for long
+// has more likely met a sleeping computer or another network. It is then still
+// the preferred way, which costs little as the fallbacks soon follow beside it.
+func fellSilent(message string, online time.Duration) bool {
+	return silent(message) && online < 10*time.Minute
 }
 
 // silent reports an attempt that ended because no answer came: at connecting,

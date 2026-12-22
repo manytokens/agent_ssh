@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -230,7 +231,8 @@ type Update struct {
 	Error       string
 	AgentSocket string
 	RemotePort  int
-	Fallback    string    // of this connection or of the next attempt
+	Fallback    string    // of this connection, or the preferred one of an attempt
+	Beside      []string  // the fallbacks that are tried beside it
 	Failed      time.Time // the last normal connection without an answer, unless one has got online
 	Session     Session
 }
@@ -269,27 +271,65 @@ func Run(ctx context.Context, c Config, logger *slog.Logger, diagnostics io.Writ
 	}
 	for ctx.Err() == nil {
 		attempt++
-		update(Update{Phase: "connecting", Attempt: attempt, RemotePort: c.RemotePort, Fallback: c.Fallback})
+		preferred := c.Fallback
+		var beside []string
+		connecting := func() {
+			update(Update{Phase: "connecting", Attempt: attempt, RemotePort: c.RemotePort, Fallback: preferred, Beside: slices.Clone(beside)})
+		}
+		connecting()
 		var online time.Time
-		err := once(ctx, c, diagnostics, func(socket string) {
+		result := race(ctx, c, diagnostics, func(way string) {
+			beside = append(beside, way)
+			logger.Warn(BesideMessage(way))
+			connecting()
+		}, func(way, socket string) {
 			// Keep the chosen port across reconnects so exported shell env stays valid.
 			automatic = false
 			online = time.Now()
-			if worked = c.Fallback; worked == "" {
+			if len(beside) > 0 {
+				logger.Info(WonMessage(way))
+			}
+			c.Fallback, worked = way, way
+			if way == "" {
 				c.Failed, normal = time.Time{}, true
+			} else if preferred == "" && !normal {
+				c.Failed = online.UTC()
 			}
 			held[c.RemotePort] = c.ID
-			update(Update{Phase: "online", Attempt: attempt, AgentSocket: socket, RemotePort: c.RemotePort, Fallback: c.Fallback, Failed: c.Failed, Session: Session{c.RemotePort, c.ID}})
+			update(Update{Phase: "online", Attempt: attempt, AgentSocket: socket, RemotePort: c.RemotePort, Fallback: way, Failed: c.Failed, Session: Session{c.RemotePort, c.ID}})
 			logger.Info("reverse tunnel online", "relay", c.Destination, "port", c.RemotePort)
 		})
 		if ctx.Err() != nil {
 			return nil
 		}
-		if !forwardingFailed(err, c.RemotePort) {
+		err := result.err
+		msg := "SSH transport exited"
+		if err != nil {
+			msg = err.Error()
+		}
+		// turn makes another way the preferred one.
+		turn := func(way string) {
+			if way != c.Fallback {
+				logger.Warn(FallbackMessage(way))
+				c.Fallback = way
+			}
+		}
+		refused := forwardingFailed(err, c.RemotePort)
+		// Where the normal connection has worked, the next start tries it first.
+		if preferred == "" && result.silent && !normal {
+			c.Failed = time.Now().UTC()
+		}
+		if refused && result.unanswered {
+			// The relay answers in this way, and not in the preferred one.
+			turn(result.way)
+			update(Update{Phase: "reconnecting", Attempt: attempt, Error: msg, RemotePort: c.RemotePort, Fallback: c.Fallback, Session: Session{c.RemotePort, c.ID}})
+		}
+		if !refused || result.unanswered {
 			// It may have got the port even if no answer arrived.
 			held[c.RemotePort] = c.ID
-		} else if id := held[c.RemotePort]; id != "" {
-			released, done := release(ctx, c, id)
+		}
+		if refused && held[c.RemotePort] != "" {
+			released, done := release(ctx, c, held[c.RemotePort])
 			if done {
 				delete(held, c.RemotePort)
 			}
@@ -298,7 +338,7 @@ func Run(ctx context.Context, c Config, logger *slog.Logger, diagnostics io.Writ
 				continue
 			}
 		}
-		if automatic && forwardingFailed(err, c.RemotePort) {
+		if automatic && refused {
 			if c.RemotePort >= 22285 {
 				return fmt.Errorf("automatic relay ports 22222-22285 unavailable: %w", err)
 			}
@@ -306,20 +346,13 @@ func Run(ctx context.Context, c Config, logger *slog.Logger, diagnostics io.Writ
 			c.RemotePort++
 			continue
 		}
-		msg := "SSH transport exited"
-		if err != nil {
-			msg = err.Error()
-		}
-		noAnswer := c.Fallback == "" && silent(msg)
-		// Where the normal connection has worked, the next start tries it first.
-		if noAnswer && !normal {
-			c.Failed = time.Now().UTC()
-		}
-		// A fallback that has connected is kept; the others take turns.
-		if noAnswer || c.Fallback != "" && c.Fallback != worked && !forwardingFailed(err, c.RemotePort) {
-			last := c.Fallback
-			c.Fallback = c.nextFallback()
-			logger.Warn(FallbackMessage(last, c.Fallback))
+		switch {
+		case refused:
+		case result.online && c.Fallback == "" && fellSilent(msg, time.Since(online)):
+			turn(c.FirstFallback(""))
+		case !result.online && c.Fallback != "" && worked == "":
+			// A fallback that has connected is kept.
+			turn("")
 		}
 		update(Update{Phase: "reconnecting", Attempt: attempt, Error: msg, RemotePort: c.RemotePort, Fallback: c.Fallback, Session: Session{c.RemotePort, held[c.RemotePort]}})
 		if !online.IsZero() && time.Since(online) > 10*time.Second {

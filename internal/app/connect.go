@@ -21,14 +21,16 @@ func rotate(path string) {
 	}
 }
 
-// patience limits the wait for the first connection. Each PTY fallback, tried
-// after an attempt that got no answer, extends it once.
+// patience limits the wait for the first connection. Each PTY fallback that an
+// attempt turns to extends it once.
 type patience struct {
 	display  *display
-	tunnel   tunnel.Config
+	tunnel   tunnel.Config // with the way that is known to the user as Fallback
 	deadline time.Time
 	tried    map[string]bool
 	started  bool
+	attempt  int // whose fallbacks beside the preferred way are counted in beside
+	beside   int
 }
 
 func newPatience(c tunnel.Config, d *display) *patience {
@@ -39,24 +41,43 @@ func newPatience(c tunnel.Config, d *display) *patience {
 // over also tells the user when the tunnel starts with a fallback or turns to
 // one, and why.
 func (p *patience) over(s Status) bool {
-	if s.Attempt == 0 { // no attempt yet, or no answer from the service
-		p.display.wait(p.tunnel, s)
-		return time.Now().After(p.deadline)
-	}
-	if !p.started && p.tunnel.Fallback != "" {
-		p.display.notice(busy, p.tunnel.StartMessage(), "")
-	}
-	p.started = true
-	if s.Fallback != p.tunnel.Fallback {
-		p.display.notice(warn, tunnel.FallbackMessage(p.tunnel.Fallback, s.Fallback), s.LastError)
-		p.tunnel.Fallback = s.Fallback
-		if !p.tried[s.Fallback] {
-			p.tried[s.Fallback] = true
-			p.deadline = time.Now().Add(p.tunnel.AttemptTime() + 4*time.Second)
+	if s.Attempt != 0 { // else no attempt yet, or no answer from the service
+		if !p.started && p.tunnel.Fallback != "" {
+			p.display.notice(busy, p.tunnel.StartMessage(), "")
 		}
+		p.started = true
+		p.tell(s)
 	}
 	p.display.wait(p.tunnel, s)
 	return time.Now().After(p.deadline)
+}
+
+func (p *patience) tell(s Status) {
+	if s.Attempt != p.attempt {
+		p.attempt, p.beside = s.Attempt, 0
+	}
+	if s.Phase == "online" && p.beside > 0 {
+		p.display.notice(good, tunnel.WonMessage(s.Fallback), "")
+		p.tunnel.Fallback, p.beside = s.Fallback, 0
+	}
+	if s.Fallback != p.tunnel.Fallback {
+		p.display.notice(warn, tunnel.FallbackMessage(s.Fallback), s.LastError)
+		p.tunnel.Fallback = s.Fallback
+		p.extend(s.Fallback)
+	}
+	for ; p.beside < len(s.Beside); p.beside++ {
+		p.display.notice(warn, tunnel.BesideMessage(s.Beside[p.beside]), "")
+		p.extend(s.Beside[p.beside])
+	}
+}
+
+func (p *patience) extend(way string) {
+	if !p.tried[way] {
+		p.tried[way] = true
+		c := p.tunnel
+		c.Fallback = way
+		p.deadline = time.Now().Add(c.AttemptTime() + 4*time.Second)
+	}
 }
 
 // A normal SSH session owns its service in the same process. Only explicit

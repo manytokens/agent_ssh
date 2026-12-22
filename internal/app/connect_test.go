@@ -17,22 +17,43 @@ func TestPatienceAnnouncesAndAwaitsFallback(t *testing.T) {
 	if p.over(Status{Attempt: 1}) || out.Len() != 0 {
 		t.Fatal(out.String())
 	}
-	// Each fallback gets time for an attempt, once.
-	for _, fallback := range []string{"jump", "relay"} {
+	// Each fallback is told once and gets time for an attempt.
+	for _, beside := range [][]string{{"jump"}, {"jump", "relay"}} {
 		p.deadline = time.Now()
 		for range 2 {
-			if p.over(Status{Attempt: 2, Fallback: fallback, LastError: "exit status 255: Timeout, server relay\r\nnot responding."}) || time.Until(p.deadline) < 30*time.Second {
+			if p.over(Status{Attempt: 1, Beside: beside}) || time.Until(p.deadline) < 30*time.Second {
 				t.Fatal("no time for the fallback")
 			}
 		}
 	}
-	if got := out.String(); strings.Count(got, "\n") != 2 || !strings.Contains(got, "timed out; falling back to a PTY connection through the jump host (exit status 255: Timeout, server relay not responding.)") ||
-		!strings.Contains(got, "did not work; trying a PTY connection to the relay (exit status 255: Timeout, server relay not responding.)") {
-		t.Fatalf("%q", got)
+	p.over(Status{Attempt: 1, Phase: "online", Fallback: "jump"})
+	want := "assh: no connection yet; falling back to a PTY connection through the jump host as well\n" +
+		"assh: no connection yet; falling back to a PTY connection to the relay as well\n" +
+		"assh: the PTY connection through the jump host was the first to work and is used\n"
+	if out.String() != want {
+		t.Fatalf("%q", out.String())
 	}
+	// The preferred way can change between attempts.
+	out.Reset()
+	p = newPatience(tunnel.Config{ConnectTimeout: 10, Fallback: "jump"}, &display{out: &out})
+	p.started = true
+	for _, s := range []Status{{Attempt: 1, Phase: "online", Fallback: "jump"}, {Attempt: 2, Phase: "online"}, {Attempt: 2, Phase: "online"}, {Attempt: 2, Phase: "reconnecting", Fallback: "jump", LastError: "exit status 255: Timeout, server relay\r\nnot responding."},
+		{Attempt: 3, Phase: "connecting", Fallback: "jump"}, {Attempt: 3, Phase: "reconnecting", LastError: "x"}, {Attempt: 4, Beside: []string{"jump"}}} {
+		if p.over(s) {
+			t.Fatal("over")
+		}
+	}
+	want = "assh: the PTY connection did not work; trying the normal connection\n" +
+		"assh: connection timed out; falling back to a PTY connection through the jump host (exit status 255: Timeout, server relay not responding.)\n" +
+		"assh: the PTY connection did not work; trying the normal connection (x)\n" +
+		"assh: no connection yet; falling back to a PTY connection through the jump host as well\n"
+	if out.String() != want {
+		t.Fatalf("%q", out.String())
+	}
+	p = newPatience(tunnel.Config{ConnectTimeout: 10}, &display{out: &out})
 	p.deadline = time.Now().Add(-time.Second)
-	if !p.over(Status{Attempt: 3}) || !strings.Contains(out.String(), "the PTY connection did not work; trying the normal connection") {
-		t.Fatal(out.String())
+	if !p.over(Status{Attempt: 3}) {
+		t.Fatal("not over")
 	}
 }
 
